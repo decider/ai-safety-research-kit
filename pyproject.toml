@@ -17,6 +17,8 @@ dependencies = ["numpy==2.2.6"]
 # The tiny test model (smoke tests, `run --backend local`). torch must come from the CPU index; see README.md.
 #   uv pip install torch==2.8.0 transformers==5.22.1 accelerate==1.10.1 --torch-backend cpu
 cpu-model = ["torch==2.8.0", "transformers==5.22.1", "accelerate==1.10.1"]
+# Beside "cpu-model": the loop that trains copies of a model on points (docs/TRAINING.md), tried on the CPU with these versions.
+train = ["peft==0.22.0"]
 # scikit-learn is imported by interplab/common/stats.py only for `auc_labels` (ROC AUC); scipy is not imported by the
 # code and is pinned only because scikit-learn needs it. The demo study needs neither.
 analysis = ["scikit-learn==1.7.2", "scipy==1.16.3"]

@@ -83,7 +83,7 @@ def test_any_other_command_exits_2_and_changes_nothing(job, args):
 
 
 def test_the_runner_reads_no_key_and_imports_only_the_standard_library():
-    src = open(os.path.join(job_util.ROOT, "interplab", "core", "runner.py")).read()
+    src = open(os.path.join(job_util.ROOT, "interplab", "core", "job", "runner.py")).read()
     code = [ln for ln in src.splitlines() if ln.startswith(("import ", "from "))]
     assert code == ["import json", "import os", "import re", "import sys", "import time"]
     assert "environ" not in src and "getenv" not in src

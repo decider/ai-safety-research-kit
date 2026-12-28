@@ -3,7 +3,7 @@
 One append-only JSON line per event. ``emit`` and ``span`` never raise into the caller: a full disk or a bad path
 costs an event, never a run. ``usd`` is a change, never a running total.
 
-Events file: the ``INTERPLAB_EVENTS`` env var, else ``<state>/events.jsonl`` once ``configure(state_dir)`` is called, else
+Events file: the ``INTERPLAB_EVENTS`` env var (or the older ``NM_EVENTS``), else ``<state>/events.jsonl`` once ``configure(state_dir)`` is called, else
 nothing is written.
 """
 import contextlib
@@ -11,6 +11,8 @@ import json
 import os
 import socket
 import time
+
+from interplab.common import env as cenv
 
 SCHEMA = 1
 FIELDS = ("session", "actor", "step", "phase", "event", "wait", "n_items", "usd", "usd_kind", "ref", "note")
@@ -34,7 +36,7 @@ def configure(state_dir=None, step=None):
 
 
 def events_path():
-    p = os.environ.get("INTERPLAB_EVENTS")
+    p = cenv.get("EVENTS") or os.environ.get("NM_EVENTS")
     if p:
         return p
     return os.path.join(_STATE["dir"], "events.jsonl") if _STATE["dir"] else None
@@ -55,7 +57,7 @@ def _write(path, rec):
 def _record(event, fields):
     t = time.time()
     rec = {"v": SCHEMA, "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t % 1 * 1000):03d}Z",
-           "session": os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("INTERPLAB_SESSION") or socket.gethostname(),
+           "session": os.environ.get("CLAUDE_SESSION_ID") or cenv.get("SESSION") or os.environ.get("NM_SESSION") or socket.gethostname(),
            "actor": "driver", "step": _STATE["step"], "phase": None, "event": event, "wait": None, "n_items": None,
            "usd": None, "usd_kind": None, "ref": None, "boot_id": _boot_id(), "pid": os.getpid(), "git": _git(),
            "note": None}

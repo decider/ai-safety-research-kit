@@ -35,6 +35,8 @@ Read this page before you add `--experimental`.
   provider's console.
 - **The Lambda route drives each GPU through the Jupyter page that each Lambda machine offers.** Lambda can change that page
   without notice, and then launches, uploads or result fetches can fail. The kit has no second route.
+- **A launch cap exists, and it is off unless you set it.** `Pool(max_launches=N)` allows at most N GPU machines for a whole run,
+  across restarts ([GPU.md](GPU.md)). Without it, a run that loses a machine may rent another one.
 - **Paid GPU routes are experimental.** Every command that can rent a paid GPU refuses unless you pass `--experimental`. The
   refusal is a prompt to read this page. It does not make a launch safe.
 

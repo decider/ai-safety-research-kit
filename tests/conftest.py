@@ -48,16 +48,6 @@ def slow_ids():
     return {line for line in lines if line and not line.startswith("#")}
 
 
-def _whole_suite(config):
-    """No test paths given (pytest falls back to testpaths), or the tests folder or the kit root given."""
-    source = getattr(getattr(pytest.Config, "ArgsSource", None), "TESTPATHS", object())
-    if getattr(config, "args_source", None) == source:
-        return True
-    root = Path(str(config.rootpath)).resolve()
-    here = Path(str(config.invocation_params.dir))
-    return any((here / a.split("::")[0]).resolve() in (root, root / "tests") for a in config.args)
-
-
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: a test that takes 8 s or more; skip with -m 'not slow'")
     if hasattr(config, "workerinput"):
@@ -66,7 +56,7 @@ def pytest_configure(config):
     if problem:
         raise pytest.UsageError(problem)
     missing = PG.torch_missing()
-    problem = PG.start_problem(_whole_suite(config), missing)
+    problem = PG.start_problem(PG.whole_suite(config), missing)
     if problem:
         raise pytest.UsageError(problem)
     notes = [PG.disk_note(config.option.basetemp)]
@@ -118,6 +108,7 @@ def _private_capacity_cache(tmp_path, monkeypatch):
     """The launcher shares capacity reads through a cache file in the temp dir; a test must never read a real
     snapshot that a live run on this machine wrote, nor leave one behind."""
     monkeypatch.setenv("INTERPLAB_CAPACITY_CACHE", str(tmp_path / "capacity_cache.json"))
+    monkeypatch.setenv("INTERPLAB_EXP_HELD_REGISTRY", str(tmp_path / "held_registry.json"))
 
 
 @pytest.fixture(autouse=True)

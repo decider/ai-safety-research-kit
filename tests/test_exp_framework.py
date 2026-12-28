@@ -140,6 +140,26 @@ def test_detection_rule_pack_is_off_by_default_and_runs_when_asked(tmp_path):
     assert not {"twins_for_detection", "no_monitor_reward"} & {r[0] for r in R.RULES}
 
 
+def test_a_monitor_may_take_points_away_but_never_the_held_out_one(tmp_path):
+    O.register_op(O.OpSpec("test_train", trains=True, gpu=True))
+    try:
+        def monitor_problems(held_out="held", **op):
+            doc = gpu_doc(ops=[dict(name="t", op="test_train", **op)], rule_packs=["detection"],
+                          evaluators=[dict(name="acting", kind="code", monitor=True),
+                                      dict(name="held", kind="code", monitor=True)],
+                          controls=dict(identical_text=True, held_out_monitor=held_out))
+            spec = load_spec(make_study(tmp_path, doc, sid="m%d" % len(list(tmp_path.glob("studies/*")))))
+            return [str(p) for p in R.validate(spec) if p.rule == "no_monitor_reward"], spec
+        ok, spec = monitor_problems(penalty=["acting"])
+        assert ok == [] and list(spec.to_doc()["ops"][0]["penalty"]) == ["acting"]
+        assert "penalty" not in monitor_problems()[1].to_doc()["ops"][0]      # old specs hash as before
+        assert "held-out monitor" in monitor_problems(penalty=["held"])[0][0]
+        assert "undeclared" in monitor_problems(penalty=["nobody"])[0][0]
+        assert "is a monitor" in monitor_problems(reward=["acting"])[0][0]     # still never a positive reward
+    finally:
+        O.OPS.pop("test_train")
+
+
 def test_unknown_rule_pack_is_an_error_and_packs_change_the_lock(tmp_path):
     spec = load_spec(make_study(tmp_path, cpu_doc(rule_packs=["detecton"]), sid="typo"))
     assert "rule_packs_known" in ids(R.validate(spec))

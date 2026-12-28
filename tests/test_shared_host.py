@@ -139,6 +139,11 @@ def test_a_study_never_queues_on_a_host_whose_supervisor_stopped(tmp_path):
     assert not os.path.exists(os.path.join(h.dir, "clients"))   # nothing recorded or sent
 
 
+def test_a_failed_boot_counts_as_a_stopped_host():
+    from interplab.infra import lambda_session as ls
+    assert ls.BOOT_FAILED in SH.STOPPED_PHASES
+
+
 def test_slot_minutes_are_cut_to_the_study_gpu_cap_at_the_host_price(tmp_path):
     h = SH.SharedHost(str(tmp_path / "shared"))
     h.put(dict(status="open", run_id="r", info={}, hourly_usd=3.29))
@@ -159,7 +164,7 @@ def _request(b, n, slot, cfg, minutes=30):
     p = os.path.join(b, f"cfg{n}.json")
     cfg.write(p)
     json.dump(dict(schema=nm_shared.SCHEMA, n=n, slot=slot, study=slot[6:], run_id=f"run{n}", config=open(p).read(),
-                   config_hash=cfg.hash, job=dict(run_id=f"run{n}", max_minutes=minutes), max_minutes=minutes),
+                   config_name="host_config.json", config_hash=cfg.hash, job=dict(run_id=f"run{n}", max_minutes=minutes), max_minutes=minutes),
               open(os.path.join(b, nm_shared.queue_name(n)), "w"))
 
 

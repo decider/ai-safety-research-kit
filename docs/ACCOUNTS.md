@@ -256,6 +256,7 @@ Names the kit sets or reads for itself. You normally leave these alone:
 | `INTERPLAB_SESSION` | name recorded in events | optional |
 | `INTERPLAB_EXP_WARM_REGISTRY`, `INTERPLAB_EXP_HELD_REGISTRY` | files that list warm and held GPU hosts | optional |
 | `INTERPLAB_ALLOW_NO_TORCH`, `INTERPLAB_ALLOW_TESTS_IN_LIVE_CHECKOUT` | override the two test-run guards | you, in tests only |
+| `INTERPLAB_OWNER_ALLOWS_BATCHES` | `1` lifts the ban on the Batches API; only when you asked for batches yourself | you, rarely |
 
 ## A short order of work
 

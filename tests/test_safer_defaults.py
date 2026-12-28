@@ -154,9 +154,9 @@ def test_a_local_backend_needs_no_flag(tmp_path, monkeypatch):
 
 def test_the_core_launcher_hands_the_flag_to_the_session_launcher():
     import inspect
-    assert '"launch", "--allow-launch", "--experimental"' in inspect.getsource(launch.start)
+    assert "\"launch\", *paid.checked_flags()" in inspect.getsource(launch.start) and paid.checked_flags() == ["--allow-launch", "--experimental"]
     from interplab.infra import gpu_session
-    assert '"start", "--allow-launch", "--experimental"' in inspect.getsource(gpu_session)
+    assert "\"start\", *paid.checked_flags()" in inspect.getsource(gpu_session)
 
 
 # ------------------------------------------------------------------------------------------------ interactive mode

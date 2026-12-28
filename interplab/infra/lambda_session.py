@@ -5,7 +5,7 @@ A cloud-init script unpacks the job, installs dependencies with uv and runs the 
 the job writes status.json, which we poll. Termination happens in `finally`, and an independent
 `watchdog` process enforces the hard deadline even if the controller dies.
 
-  python -m interplab.infra.lambda_session launch --experimental --allow-launch --types TYPE --job JOBDIR --state STATEDIR \
+  python -m interplab.infra.lambda_session launch --allow-launch --job JOBDIR --state STATEDIR \
       --setup "uv pip install ..." --run "python gpu_job.py generate" --run "python gpu_job.py readout" \
       --done-phase ro_done --fetch gen.jsonl --fetch 'readout_part*.npz' [--max-minutes 75] [--upload big_input.jsonl]
   python -m interplab.infra.lambda_session launch ... --adopt   (the instance is already in STATEDIR/receipt.json: launch.py
@@ -44,15 +44,17 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from interplab.common import paid
+from interplab.common import env as cenv
+from interplab.common import paid, project
 
 API = "https://cloud.lambda.ai/api/v1"
-UA = "interplab/0.1 (+python-urllib)"   # says what this client is; the provider's front end refuses Python's default name
+UA = "python-requests/2.34.2"   # Lambda's Cloudflare front rejects Python's default user agent
+PREFERENCE = list(project.current().gpu_types)     # single GPUs a launch without --types tries, in order
 REMOTE = "/home/ubuntu/job"
-USER_DATA_LIMIT = 900_000
-LAUNCH_GAP_S = 12   # the provider's API documents that /instance-operations/launch takes one request per 12 s; 429 above
+USER_DATA_LIMIT = 900_000   # ours: the provider documents 1 MB of plain text for a launch's user_data (docs.lambda.com/api/cloud); never raise it to that
+LAUNCH_GAP_S = 12   # docs.lambda.com/api/cloud : /instance-operations/launch takes one request per 12 s; 429 above
 # After an accepted terminate, Lambda can list the instance as "terminating" (or keep listing it) for longer than the
-# old 6-minute check: a driver once gave up twice and then waited for the watchdog at the hard deadline. Keep
+# old 6-minute check: a driver could give up and then wait for the watchdog at the hard deadline. Keep
 # checking for VERIFY_ACCEPTED_S, backing off from 10 s to 30 s. A terminate never accepted keeps the short check.
 VERIFY_ACCEPTED_S = 25 * 60
 VERIFY_UNACCEPTED_SLEEPS = [10] * 36
@@ -86,6 +88,23 @@ def http(method, url, body=None, headers=None, timeout=60, raw=False):
 NET_DOWN_MAX_S = 900   # how long the session loop rides out a network outage before it gives the host up
 
 
+class NotebookSilent(RuntimeError):
+    """The opt-in silent-host limit was reached (``--notebook-silent-minutes``)."""
+
+
+def silent_minutes(value):
+    """The opt-in silent-host limit in minutes: None (off), or a number of at least SILENT_MIN."""
+    if value is None or value == "":
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value < SILENT_MIN:
+        raise ValueError(f"the silent-host limit must be at least {SILENT_MIN:g} minutes: a good host can take several minutes")
+    return value
+
+
+SILENT_MIN = 4.0
+
+
 def transient_net_error(e):
     """A network failure that says nothing about the host: a URLError or socket error (proxy refusal, dropped tunnel,
     timeout) or an HTTP 429 / 5xx from the API. Other HTTP errors (401, 404) are real answers and are not retried."""
@@ -94,31 +113,25 @@ def transient_net_error(e):
     return isinstance(e, (urllib.error.URLError, OSError, TimeoutError))
 
 
+# The error codes the provider documents for a launch request (https://cloud.lambda.ai/api/v1/openapi.json, version 1.10.0).
+LAUNCH_ERROR_CODES = frozenset({
+    "instance-operations/launch/insufficient-capacity", "instance-operations/launch/file-system-in-wrong-region",
+    "instance-operations/launch/file-system-not-in-vpc", "global/invalid-parameters", "global/object-does-not-exist",
+    "global/quota-exceeded", "global/invalid-api-key", "global/account-inactive", "global/invalid-address", "global/rate-limited"})
+
+
+def launch_error_code(error):
+    """Why the provider refused a launch: its code if it is on the fixed list, else "other". Only a name from this file is ever
+    returned, so the reply's message and headers cannot reach a log. It never raises."""
+    try:
+        code = json.loads(error.read(65536))["error"]["code"]
+        return code if code in LAUNCH_ERROR_CODES else "other"
+    except Exception:
+        return "other"
+
+
 def api(method, path, body=None, timeout=60):
     return http(method, API + path, body, {"Authorization": "Bearer " + os.environ["LAMBDA_CLOUD_API"]}, timeout=timeout)
-
-
-def resolve_ssh_key(api_fn=None):
-    """The name of the SSH key a launch request must carry. The provider's API wants one on every launch, although
-    this code never uses SSH (the host is reached through Jupyter). In order: ``INTERPLAB_LAMBDA_SSH_KEY``, then
-    ``lambda_ssh_key`` in settings.json, then the account's only key, read from the API. With no key on the account,
-    or several and none chosen, it stops with a message that says what to do."""
-    from interplab.common import settings
-    name = settings.lambda_ssh_key()
-    if name:
-        return name
-    try:
-        keys = [k.get("name") for k in (api_fn or api)("GET", "/ssh-keys")["data"] if k.get("name")]
-    except Exception as e:   # noqa: BLE001  the launch cannot go on without a key name
-        raise SystemExit(f"could not read the account's SSH keys ({type(e).__name__}); put the key's name in "
-                         "settings.json as \"lambda_ssh_key\" (or set INTERPLAB_LAMBDA_SSH_KEY)") from None
-    if len(keys) == 1:
-        return keys[0]
-    if not keys:
-        raise SystemExit("the cloud account has no SSH key: the provider's API needs one on every launch. Add any "
-                         "public key on the provider's SSH-keys page, then launch again.")
-    raise SystemExit(f"the cloud account has {len(keys)} SSH keys: put the name of the one to use in settings.json as "
-                     "\"lambda_ssh_key\" (or set INTERPLAB_LAMBDA_SSH_KEY)")
 
 
 class Session:
@@ -172,10 +185,16 @@ class Session:
     def update(self, **fields):
         return self._write(fields)
 
+    def notebook_answered(self):
+        """A call to the host's notebook just succeeded, in whichever process (the pool, the side fetcher, a controller). Written down once, and only when this
+        session has the silent-host limit, which must never fire after it."""
+        if self.r.get("notebook_silent_minutes") and not self.r.get("notebook_answered_unix"):
+            self._write(None, compute=lambda cur: None if cur.get("notebook_answered_unix") else dict(notebook_answered_unix=time.time()))
+
     def discard(self):
         """Remove the receipt and forget it. save() writes only fields that differ from the last read, so once the
         file is gone the remembered copy must go too: otherwise the next attempt's unchanged fields (type,
-        hourly_usd, ...) are never written (seen once)."""
+        hourly_usd, ...) are never written."""
         with open(self.path + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if os.path.exists(self.path):
@@ -237,7 +256,7 @@ class Session:
 
     def verify_closed(self, why):
         """One lookup and no terminate request: record the close if this check sees it. Returns True once termination
-        is verified. Never raises: a driver's close wait calls it every few minutes ."""
+        is verified. Never raises: a driver's close wait calls it every few minutes."""
         try:
             r = self.latest()
             if r.get("termination_verified") or not r.get("instance_id"):
@@ -264,8 +283,10 @@ class Session:
                 # A known ID can still be absent from the listing just after
                 # launch. Attempt cleanup by that ID even if its lookup failed.
                 api("POST", "/instance-operations/terminate", {"instance_ids": [self.r["instance_id"]]})
-                self.update(terminate_accepted=True,
-                            terminate_requested_unix=self.r.get("terminate_requested_unix", time.time()))
+                # the first request time wins: a stale copy in another process (the launch controller after a pool-ordered
+                # shutdown) must not rewrite it with a later one
+                first = self.latest().get("terminate_requested_unix") or self.r.get("terminate_requested_unix") or time.time()
+                self.update(terminate_accepted=True, terminate_requested_unix=first)
                 break
             except Exception as e:
                 log("terminate error", type(e).__name__, str(e)[:160])
@@ -333,7 +354,7 @@ def upload_binary(j, path, chunk_mb=16, retries=4, *, deadline_unix=None, progre
     successful part PUT, with name, part, parts_done, bytes_done and total_bytes. A deadline bounds each
     request and retry sleep; the session watchdog still owns the rental's hard termination deadline.
     """
-    from interplab.host import nm_orders   # stdlib only
+    from interplab.host import nm_orders  # stdlib only
     name = os.path.basename(path)
     chunk_bytes = int(chunk_mb * 2 ** 20)
     if not nm_orders.NAME_SAFE_RE.fullmatch(name) or name in (".", ".."):
@@ -412,17 +433,26 @@ def upload_binary(j, path, chunk_mb=16, retries=4, *, deadline_unix=None, progre
     log("uploaded (binary)", name, sent, "bytes")
 
 
+# tar needs the xz program for this; Python reads xz by itself, and cloud-init (which runs the script) is Python, so it is always there
+UNPACK = """tar -xJf .job.tar.xz || python3 -c "import tarfile; tarfile.open('.job.tar.xz').extractall('.')"
+rm -f .job.tar.xz"""
+
+
 def bundle(job_dir):
-    """The job dir as base64 tar.gz text for the boot script; the slow part of building it, so a launch builds it once."""
+    """The job dir as base64 tar.xz text for the boot script; the slow part of building it, so a launch builds it once.
+    xz, not gzip: it also finds the same code in two files, so the text is about a third smaller (``UNPACK`` opens it)."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(fileobj=buf, mode="w:xz", preset=9) as tar:
         for name in sorted(os.listdir(job_dir)):
             tar.add(os.path.join(job_dir, name), arcname=name)
     return base64.b64encode(buf.getvalue()).decode()
 
 
 FS_ROOT = "/lambda/nfs"   # where Lambda mounts an attached filesystem: <FS_ROOT>/<name>; the script also tries /home/ubuntu/<name>
-                          # (older images). Unverified until the first boot: see docs/GPU.md
+                          # (older images). Unverified until the first boot
+NET_PROBES = ("https://pypi.org/simple/uv/", "https://astral.sh/")   # the boot waits until one of them answers
+NET_WAIT_S = 300          # ... at most this long (a host can come up without a network for a minute or two)
+BOOT_FAILED = "boot_failed"   # status.json phase: uv or the setup failed, the job was not run; the controller closes the host at once
 FS_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 READY_PHASES = ("nm_serving", "shared_serving", "fs_ready")   # the first of these in status.json is "first order ready"
 
@@ -437,7 +467,12 @@ def boot_script(job_dir, setup, runs, env=None, blob=None, file_system=None):
     """The cloud-init script. Every traced line carries a Unix clock (PS4), and `bt NAME` writes a BOOT_T line at each
     phase boundary; both land in job.log, which every session fetches.
     With ``file_system`` (a name Lambda attached at launch) and the mount present, the HF cache, uv's cache and
-    Python builds, and a tar of the venv live on it; with the mount missing or no name it is today's script."""
+    Python builds, and a tar of the venv live on it; with the mount missing or no name it is today's script.
+
+    The job is not run when uv cannot be installed, or ``setup`` ends non-zero or sets ``SETUP_FAILED`` (a retry loop
+    whose every try failed; an ``echo`` after the last try would hide it from the exit code). status.json then says
+    ``boot_failed`` and the controller fetches the log and ends the rental."""
+    probes = " || ".join(f"curl -sI -o /dev/null --connect-timeout 4 --max-time 8 {u}" for u in NET_PROBES)
     blob = bundle(job_dir) if blob is None else blob
     # Commands are shell code; their diagnostic copies must remain literal data.
     run_lines = "\n".join(f"( {cmd} ) || printf '%s\\n' {shlex.quote('RUN FAILED: ' + cmd)}" for cmd in runs)
@@ -446,12 +481,15 @@ def boot_script(job_dir, setup, runs, env=None, blob=None, file_system=None):
         if bad:
             raise ValueError(f"boot env takes numbers only: {bad}")
         run_lines = "\n".join(f"export {k}={float(v)!r}" for k, v in sorted(env.items())) + "\n" + run_lines
+    # uv downloads Python for the venv, and one failed download would lose a healthy host
+    build_venv = ("VENV=; for i in 1 2 3; do rm -rf /opt/venv; uv venv -p 3.12 /opt/venv && . /opt/venv/bin/activate && VENV=1 && break; sleep 5; done\n"
+                  "[ -n \"$VENV\" ] || boot_fail \"the venv could not be made\"")
     if file_system:
         mount = f"{FS_ROOT}/{check_fs_name(file_system)}"
         key = hashlib.sha256((setup + "|py3.12").encode()).hexdigest()[:12]   # a new setup string is a new venv tar
         fs_block = f"""MNT=
 for d in {mount} /home/ubuntu/{file_system}; do [ -d "$d" ] && MNT=$d && break; done
-FS=$MNT/interplab-cache
+FS=$MNT/{project.current().package}-cache
 if [ -n "$MNT" ] && mkdir -p $FS; then
   FS_ON=1
   export HF_HOME=$FS/hf UV_CACHE_DIR=$FS/uv UV_PYTHON_INSTALL_DIR=$FS/python
@@ -466,8 +504,7 @@ VT=$FS/venv-{key}.tar
   . /opt/venv/bin/activate
   bt venv_restored
 else
-  rm -rf /opt/venv
-  uv venv -p 3.12 /opt/venv && . /opt/venv/bin/activate
+  """ + build_venv + """
   bt venv_built
 fi
 """
@@ -477,7 +514,7 @@ fi
 """
     else:
         fs_block, save_block = "FS_ON=0\n", ""
-        venv_block = "uv venv -p 3.12 /opt/venv && . /opt/venv/bin/activate\n"
+        venv_block = build_venv + "\n"
     return f"""#!/bin/bash
 mkdir -p {REMOTE} && cd {REMOTE}
 exec >>{REMOTE}/job.log 2>&1
@@ -486,22 +523,44 @@ set -x
 bt() {{ echo "BOOT_T $1 $(date +%s.%N)"; }}
 bt cloud_init_start
 printf '{{"phase":"boot","booting_unix":%s}}\\n' "$(date +%s)" > status.json
-echo '{blob}' | base64 -d | tar -xz
+echo '{blob}' | base64 -d > .job.tar.xz
+{UNPACK}
 chown -R ubuntu:ubuntu {REMOTE}
 bt job_unpacked
 export HOME=/root
 nvidia-smi
-curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH=/root/.local/bin:$PATH
+boot_fail() {{ printf '{{"phase":"{BOOT_FAILED}","ok":false,"error":"%s"}}\\n' "$1" > status.json; bt {BOOT_FAILED}; chmod -R a+rX {REMOTE}; exit 0; }}
+NET_END=$(( $(date +%s) + {NET_WAIT_S} ))
+NET_MARK=net_up
+until {probes}; do
+  [ "$(date +%s)" -lt "$NET_END" ] || {{ NET_MARK=net_never; break; }}
+  sleep 5
+done
+bt $NET_MARK
+UV_TRIES="1 2 3 4 5"
+[ $NET_MARK = net_up ] || UV_TRIES=1          # with no network after the whole wait, more tries only keep a dead host rented
+for i in $UV_TRIES; do
+  command -v uv >/dev/null && break
+  curl -LsSf --connect-timeout 20 --max-time 120 https://astral.sh/uv/install.sh | sh
+  command -v uv >/dev/null && break
+  python3 -m pip install --user --break-system-packages uv || python3 -m pip install --user uv
+  command -v uv >/dev/null && break
+  sleep 3
+done
+command -v uv >/dev/null || boot_fail "uv could not be installed ($NET_MARK)"
 bt uv_installed
 {fs_block}{venv_block}bt venv_done
 echo '{{"phase":"setup"}}' > status.json
 ( set +x; while true; do echo "BOOT_T hf_bytes $(date +%s) $(du -sb "${{HF_HOME:-/root/.cache/huggingface}}" 2>/dev/null | cut -f1)"; sleep 10; done ) &
 BT_SAMPLER=$!
 bt setup_start
+SETUP_FAILED=
 {setup}
-bt setup_done
+SETUP_RC=$?
 kill $BT_SAMPLER 2>/dev/null
+[ "$SETUP_RC" = 0 ] && [ -z "$SETUP_FAILED" ] || boot_fail "setup failed (exit $SETUP_RC $SETUP_FAILED)"
+bt setup_done
 {save_block}{run_lines}
 chmod -R a+rX {REMOTE}
 """
@@ -525,6 +584,29 @@ class LaunchUnknown(SystemExit):
     """A launch request failed in a way that does not say whether an instance exists, and no lookup could tell."""
 
 
+def resolve_ssh_key(api_fn=None):
+    """The name of the SSH key a launch request must carry. The provider's API wants one on every launch, although
+    this code never uses SSH (the host is reached through Jupyter). In order: ``INTERPLAB_LAMBDA_SSH_KEY``, then
+    ``lambda_ssh_key`` in settings.json, then the account's only key, read from the API. With no key on the account,
+    or several and none chosen, it stops with a message that says what to do."""
+    from interplab.common import settings
+    name = settings.lambda_ssh_key()
+    if name:
+        return name
+    try:
+        keys = [k.get("name") for k in (api_fn or api)("GET", "/ssh-keys")["data"] if k.get("name")]
+    except Exception as e:   # noqa: BLE001  the launch cannot go on without a key name
+        raise SystemExit(f"could not read the account's SSH keys ({type(e).__name__}); put the key's name in "
+                         "settings.json as \"lambda_ssh_key\" (or set INTERPLAB_LAMBDA_SSH_KEY)") from None
+    if len(keys) == 1:
+        return keys[0]
+    if not keys:
+        raise SystemExit("the cloud account has no SSH key: the provider's API needs one on every launch. Add any "
+                         "public key on the provider's SSH-keys page, then launch again.")
+    raise SystemExit(f"the cloud account has {len(keys)} SSH keys: put the name of the one to use in settings.json as "
+                     "\"lambda_ssh_key\" (or set INTERPLAB_LAMBDA_SSH_KEY)")
+
+
 class LaunchTiming:
     """Local API-call timing, independent of receipts that a refusal deletes.
 
@@ -535,9 +617,8 @@ class LaunchTiming:
     """
 
     def __init__(self, state, now=None, monotonic=None):
-        from interplab.common.telemetry import _write
         self.path = os.path.join(state, "launch_timing.jsonl")
-        self.write = _write
+        self.write = project.current().hook("telemetry_write")
         self.now, self.monotonic = now or time.time, monotonic or time.monotonic
         self.observation_seq, self.observed = 0, None
 
@@ -594,16 +675,16 @@ class Launcher:
         if len(self.user_data(self.now() + 10 * 365 * 86400).encode()) > USER_DATA_LIMIT:
             raise SystemExit("job bundle too large for user_data; trim the job dir")
 
-
     def key_name(self):
-        """The SSH key name for the launch request, resolved once (``resolve_ssh_key``)."""
+        """The SSH key name a launch request must carry: ``--ssh-key``, else the profile's (a name, or a function asked once)."""
         if not self.ssh_key:
-            self.ssh_key = resolve_ssh_key()
+            name = project.current().ssh_key_name      # a name, "module:function" or a function
+            self.ssh_key = project.load(name)() if callable(name) or ":" in name else name
         return self.ssh_key
 
     def user_data(self, deadline):
-        # the job may read the deadline (a job can stop at its margin before it)
-        return boot_script(None, self.setup, self.runs, env={"INTERPLAB_DEADLINE_UNIX": round(deadline, 1)}, blob=self.blob,
+        # the job may read the deadline (a host job stops at its margin before it)
+        return boot_script(None, self.setup, self.runs, env={project.current().env("DEADLINE_UNIX"): round(deadline, 1)}, blob=self.blob,
                            file_system=self.file_systems[0] if self.file_systems else None)
 
     def find_by_name(self, name, tries=3, wait_s=5):
@@ -644,16 +725,23 @@ class Launcher:
         for t, region, hourly in cands:
             if hourly is None or not math.isfinite(hourly) or hourly <= 0 or (
                     self.max_hourly_usd is not None and hourly > self.max_hourly_usd):
-                self.log(f"skipped {t}: its price ({hourly} USD/h) is missing, invalid or above the limit this launch "
-                         f"was costed at ({self.max_hourly_usd} USD/h); update the spec's price if the provider raised it")
+                self.log("price absent, invalid, or above cap for", t, "; skipped")
                 continue
-            name = "interplab-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+            name = project.current().package + "-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
             t_req = self.now()
             deadline = t_req + self.max_minutes * 60
             ud = self.user_data(deadline)
             s.r = dict(name=name, type=t, region=region, hourly_usd=hourly, launch_requested_unix=t_req,
                        deadline_unix=deadline, termination_verified=False, launch_pending=True, billing_unknown=True)
             s.save()
+            counter = cenv.get("LAUNCH_LIMIT_FILE")      # launch_counter.ENV: not imported here, so a run without a limit loads nothing new
+            if counter:      # opt-in run-scoped launch limit (Pool max_launches): counted and written before the request, fails closed
+                try:
+                    from interplab.infra import launch_counter
+                    launch_counter.take_post(counter, name)
+                except BaseException:
+                    s.update(launch_pending=False, billing_unknown=False, launch_error="launch counter refused the request")
+                    raise
             if self.before_post is not None:
                 try:
                     self.before_post()
@@ -682,9 +770,13 @@ class Launcher:
                 self.timing.emit("post_http_error", **attempt, api_call_enter=entered,
                     dispatch_seconds=dispatch_seconds, http_status=e.code,
                     api_seconds=self.timing.monotonic() - entered["monotonic_seconds"])
-                self.log("launch HTTP response", t, region, e.code, e.read()[:200])
+                once = cenv.on("SINGLE_LAUNCH_POST")
+                self.log("launch HTTP response", t, region, e.code)
                 if e.code in {400, 401, 403, 404, 409, 422, 429}:
                     s.update(launch_pending=False, billing_unknown=False)
+                    self.log("launch refused; provider code:", launch_error_code(e))      # read after the receipt is saved
+                    if once:
+                        raise RuntimeError(f"single launch request refused (HTTP {e.code})") from None
                     if e.code == 429:
                         self.next_post = self.now() + LAUNCH_GAP_S
                         break
@@ -723,21 +815,18 @@ def launch(args):
         if missing:   # run anyway (run_session terminates in `finally`), but no cost cap or receipt cost is possible
             log("WARNING: adopted receipt lacks", ", ".join(missing), "; the cost controller cannot start")
         return run_session(s, args)
-    paid.require(getattr(args, "experimental", False))     # first: before any ledger read or network call
+    paid.require(getattr(args, "experimental", False))      # first: before any network call
     if not getattr(args, "allow_launch", False):
-        raise SystemExit("refused: a paid launch needs --allow-launch (only the session that holds the user's approval "
-                         "and the ledger reservation launches). This command checks no ledger and no instance limit: "
-                         "launch a study with `python -m interplab.exp run` instead")
-    if not getattr(args, "types", None):
-        raise SystemExit("refused: --types is required. There is no default instance type, so a launch never takes a "
-                         "type, and a price, that nobody named")
-    from interplab.infra import gpu_session      # the same key check the core launcher runs, before any API call
-    leaks = gpu_session.launch_key_problems(
-        args.job, [("--setup", args.setup)] + [("--run", r) for r in args.run or []],
-        [os.path.abspath(u) for u in list(getattr(args, "upload", None) or []) + list(getattr(args, "upload_binary", None) or [])])
-    if leaks:
-        raise SystemExit("refused: this launch would send a key, or a file that could not be checked, to the host ("
-                         + "; ".join(leaks[:6]) + "). " + gpu_session.KEY_REFUSAL)
+        raise SystemExit("refused: a paid launch needs --allow-launch (only the session that holds the user's approval and the ledger reservation "
+                         "launches). This command checks no ledger and no instance limit; launch through interplab.core.launch or interplab.exp run")
+    if not args.types:
+        raise SystemExit("refused: --types is required. There is no default instance type, so a launch never takes a type, and a price, that nobody named")
+    if project.current().strict:
+        from interplab.infra import gpu_session
+        leaks = gpu_session.launch_key_problems(args.job, [("--setup", args.setup)] + [("--run", r) for r in args.run or []],
+                                                [os.path.abspath(u) for u in list(getattr(args, "upload", None) or []) + list(getattr(args, "upload_binary", None) or [])])
+        if leaks:
+            raise SystemExit("refused: this launch would send a key, or a file that could not be checked, to the host (" + "; ".join(leaks[:6]) + "). " + gpu_session.KEY_REFUSAL)
     fs = getattr(args, "file_system", None)
     L = Launcher(args.state, args.job, args.setup, args.run, args.max_minutes, args.types, args.regions, args.ssh_key,
                  max_hourly_usd=getattr(args, "max_hourly_usd", None), file_systems=[fs] if fs else (),
@@ -752,10 +841,50 @@ def launch(args):
     return run_session(L.s, args)
 
 
+class SilentHost:
+    """The opt-in silent-host limit (``--notebook-silent-minutes N``, off by default): ``check`` raises once the host has been seen active for N minutes and no call
+    to its notebook has succeeded from any process that keeps this receipt (``Session.notebook_answered``), whether or not the provider lists an address.
+    Only time this process watched counts: not a listing outage, nor what passed before a restart. It ends this session the usual way and asks for no other host."""
+
+    def __init__(self, s, minutes):
+        self.s, self.minutes = s, silent_minutes(minutes)
+        self.since, self.tries, self.error, self.gap = None, 0, None, None
+        if self.minutes is not None:
+            s.update(notebook_silent_minutes=self.minutes)     # the other processes read it here
+
+    def unseen(self):
+        """The provider's listing did not answer: the time until it does is not counted."""
+        self.gap = self.gap or time.time()
+
+    def failed(self, error):
+        self.tries, self.error = self.tries + 1, type(error).__name__
+
+    def check(self, address_listed):
+        """Called when the host is active and this process has had no answer."""
+        if self.minutes is None:
+            return
+        now = time.time()
+        if self.since is None:
+            self.since = now
+        elif self.gap is not None:
+            self.since += now - self.gap
+        self.gap = None
+        if now - self.since <= 60 * self.minutes:
+            return
+        r = self.s.latest()                                   # what another process may have written
+        if r.get("notebook_answered_unix") or r.get("jupyter_unix"):
+            return
+        self.s.update(notebook_silent=dict(limit_minutes=self.minutes, watched_minutes=round((now - self.since) / 60, 2), address_listed=address_listed,
+                                           failed_calls=self.tries, last_error=self.error, at_unix=now))
+        raise NotebookSilent(f"notebook_silent: active for {(now - self.since) / 60:.1f} min and no notebook call has succeeded "
+                             f"(address listed: {'yes' if address_listed else 'no'}, failed calls: {self.tries})")
+
+
 def run_session(s, args):
     """Watch a launched instance: Jupyter, uploads, phases, retrieval; terminate in `finally`."""
-    done = False
+    done, why_early = False, "stopped_early"
     try:
+        silent = SilentHost(s, getattr(args, "notebook_silent_minutes", None))
         j, phase = None, None
         net_down_since = None
         while time.time() < s.r["deadline_unix"] - 240:
@@ -765,11 +894,12 @@ def run_session(s, args):
             except Exception as e:
                 if not transient_net_error(e):
                     raise
-                # A proxy refusal or a dropped tunnel is not a lost host: a booted host was once lost to one 403.
+                # A proxy refusal or a dropped tunnel is not a lost host.
                 net_down_since = net_down_since or time.time()
                 if time.time() - net_down_since > NET_DOWN_MAX_S:
                     raise
                 log("listing error (retrying)", type(e).__name__, str(e)[:120])
+                silent.unseen()
                 time.sleep(20)
                 continue
             if inst is None:
@@ -801,8 +931,15 @@ def run_session(s, args):
                                 log("binary upload failed", os.path.basename(up), type(e).__name__, str(e)[:120])
                     except Exception as e:
                         log("jupyter not ready", type(e).__name__)
+                        silent.failed(e)
                 elif time.time() - s.r.get("active_unix", time.time()) > args.endpoint_wait:
                     raise RuntimeError("no Jupyter endpoint within the allowed wait")
+                if j is None:
+                    try:
+                        silent.check(bool(cand))
+                    except NotebookSilent:
+                        why_early = "notebook_silent"
+                        raise
             if j is not None:
                 try:
                     st = json.loads(jget(j, "status.json"))
@@ -817,6 +954,10 @@ def run_session(s, args):
                             log(st["traceback"][-1500:])
                     elif "done" in st and st.get("done") != s.r.get("_last_done"):
                         s.r["_last_done"] = st["done"]; log("progress", st.get("done"), "/", st.get("n"))
+                    if phase == BOOT_FAILED:
+                        why_early = BOOT_FAILED
+                        log("the host did not set up; the job was not run:", st.get("error"))
+                        break
                     if phase == args.done_phase or phase in args.fail_phase or (phase and phase.endswith("_error") and args.stop_on_error):
                         break
                 except urllib.error.HTTPError as e:
@@ -834,17 +975,46 @@ def run_session(s, args):
             s.r["retrieved"] = wanted; s.r["final_phase"] = phase; s.save()
             done = phase == args.done_phase
     finally:
-        s.terminate("completed" if done else "stopped_early")
+        s.terminate("completed" if done else why_early)
 
 
 def is_taken(early_dir, name):
     """True when ``early/<name>`` is an empty file: the pool took that result into its own results/ and left a marker
-    (``gpu_pool.take_early``), so neither the side fetcher nor the final retrieval fetches it again ."""
+    (``gpu_pool.take_early``), so neither the side fetcher nor the final retrieval fetches it again."""
     p = os.path.join(early_dir, name)
     try:
         return os.path.isfile(p) and os.path.getsize(p) == 0
     except OSError:
         return False
+
+
+TURN_STALE_S = 180.0
+
+
+def take_turn(early_dir, name, now=time.time):
+    """Before the download of a pack: True when no one else on this machine is downloading it. The pool and the side fetcher both
+    ask, so they fetch different packs side by side. A mark older than ``TURN_STALE_S`` is a dead downloader's and is ignored."""
+    if not early_dir or not os.path.isdir(early_dir):
+        return True
+    p = os.path.join(early_dir, f".{name}.turn")
+    try:
+        os.close(os.open(p, os.O_CREAT | os.O_EXCL))
+        return True
+    except FileExistsError:
+        try:
+            if now() - os.path.getmtime(p) < TURN_STALE_S:
+                return False
+            os.utime(p)
+        except OSError:
+            return False          # it ended just now: ask again
+        return True
+
+
+def end_turn(early_dir, name):
+    try:
+        os.remove(os.path.join(early_dir or "", f".{name}.turn"))
+    except OSError:
+        pass
 
 
 def retrieve_final(j, wanted, out_dir, early_dir, log=print, jget_fn=None, min_free_gb=None):
@@ -875,7 +1045,7 @@ def retrieve_final(j, wanted, out_dir, early_dir, log=print, jget_fn=None, min_f
 
 def rebuild(args):
     """A minimal session dir for a live instance found from a fresh container that has no local receipt
-    (see docs/GPU.md). The fields come from the plan's records (the plan notes, the ledger row); the instance
+    The fields come from the plan's records (Now, the ledger row); the instance
     must exist and not be terminated. Afterwards attach a controller and start the watchdog as after a restart."""
     s = Session(args.state)
     if os.path.exists(s.path):
@@ -941,21 +1111,20 @@ def main():
     a.add_argument("--upload", action="append", default=[], help="local text file PUT into the job dir once Jupyter is reachable")
     a.add_argument("--upload-binary", action="append", default=[],
                    help="local binary file sent as up_<name>.pNN parts plus up_<name>.json once Jupyter is reachable")
-    a.add_argument("--types", nargs="+", default=None,
-                   help="instance types to try, in order. Required for a launch (not with --adopt): there is no "
-                        "default, so a launch never takes a type, and a price, that nobody named")
-    paid.add_flag(a)
-    a.add_argument("--allow-launch", action="store_true",
-                   help="required for a launch (not with --adopt): the user approved this spend in this session")
+    a.add_argument("--types", nargs="+", default=PREFERENCE or None)
     a.add_argument("--regions", nargs="+", default=None, help="preferred regions, tried first")
     a.add_argument("--max-minutes", type=float, default=75)
     a.add_argument("--max-hourly-usd", type=float)
     a.add_argument("--endpoint-wait", type=float, default=900)
-    a.add_argument("--ssh-key", default=None, help="name of the account's SSH key (default: settings.json, else the "
-                                                    "account's only key)")
+    a.add_argument("--notebook-silent-minutes", type=silent_minutes, default=None,
+                   help="end the session when the host has been active this long and no notebook call has ever succeeded (default: off)")
+    a.add_argument("--ssh-key", default=None, help="name of the account's SSH key (default: the profile's)")
     a.add_argument("--file-system", default=None, help="name of a Lambda filesystem to attach at launch (needs --fs-region)")
     a.add_argument("--fs-region", default=None, help="the filesystem's region; the launch is tried there only")
     a.add_argument("--stop-on-error", action="store_true")
+    a.add_argument("--allow-launch", action="store_true", help="required for a launch (not with --adopt): the user approved this spend")
+    if project.current().strict:
+        paid.add_flag(a)
     a.add_argument("--adopt", action="store_true", help="the receipt already holds the launched instance (launch.py start)")
     w = sub.add_parser("watchdog")
     w.add_argument("--state", required=True)

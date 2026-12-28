@@ -22,13 +22,17 @@ becomes an error result. ``OPS[<op>]`` runs the same function on one unit, so th
 ``EXP_OPS`` (and, if it wants, ``EXP_BATCH_OPS``) in the shapes above; ``load_plugins`` adds them to the tables
 before the first unit runs. The sandbox side registers the same names with ``interplab.exp.ops.register_op``.
 """
+import contextlib
+from functools import wraps
 import os
 import time
 import traceback
 
 if __package__:
+    from . import nm_orders
     from . import nm_exp_agent as AG
 else:
+    import nm_orders
     import nm_exp_agent as AG
 
 
@@ -50,20 +54,135 @@ def op_echo(unit, ctx):
     return dict(echo=unit.get("args", {})), None
 
 
+def _with_adapter(op):
+    """Scope one imported LoRA to one HF unit, including all prompts or inputs in it."""
+    @wraps(op)
+    def run(unit, ctx):
+        args = unit["args"]
+        if "adapter" not in args:
+            return op(unit, ctx)
+        name = args["adapter"]
+        bank = getattr(ctx, "lora_bank", None)
+        weights = config = None
+        try:
+            if name != "base":
+                f2 = _own_part("adapters", "an order asks for an adapter")
+                if name not in f2.NAMES:
+                    raise ValueError("adapter must be base, organism or twin")
+                imported = getattr(ctx, "_exp_adapter_import", None)
+                if (not imported or imported["dest"] != f2.ADAPTERS
+                        or name not in imported["adapters"]):
+                    raise ValueError("adapter requires a verified import into the adapters folder")
+                files = imported["adapters"][name]["files"]
+                weights = files["adapter_model.safetensors"]["sha256"]
+                config = files["adapter_config.json"]["sha256"]
+                bank = f2.load_adapters(ctx, names=(name,))
+                ad = bank.adapters[name]
+                if ad.get("sha256") != weights or ad.get("config_sha256") != config:
+                    raise ValueError("loaded adapter differs from verified import")
+            if bank is not None:
+                bank.use(name)
+                if bank.active != (None if name == "base" else name):
+                    raise RuntimeError("adapter selection failed")
+            result, arrays = op(unit, ctx)
+            result.update(adapter=name, adapter_sha256=weights, adapter_config_sha256=config)
+            return result, arrays
+        finally:
+            if bank is not None:
+                bank.use(None)
+                if bank.active is not None:
+                    raise RuntimeError("failed to restore base model")
+    return run
+
+
 def op_generate(unit, ctx):
+    """Generate from chat prompts or continue from a verified singleton exact token prefix."""
+    args = unit["args"]
+    if "prompt_ids" in args or "prompt_ids_sha256" in args:
+        return _generate_exact(unit, ctx)
+    return _generate_chat(unit, ctx)
+
+
+@_with_adapter
+def _generate_chat(unit, ctx):
     """``args``: prompts [str | messages], max_new_tokens, temperature, n (samples per prompt), enable_thinking
     (optional: true or false for chat templates that have a thinking switch; left out, the template decides). Keeps
-    thinking and whether each reply hit max_new_tokens (``cut``)."""
+    thinking and whether each reply hit max_new_tokens (``cut``). An exact singleton prefix uses ``prompt_ids``
+    and ``prompt_ids_sha256`` with ``return_ids=True`` in place of chat prompts."""
     a = unit["args"]
     pol = AG.HFPolicy(ctx.model, ctx.tok, seed=int(unit.get("seed", 0)), temperature=float(a.get("temperature", 0.7)),
                       enable_thinking=a.get("enable_thinking"))
+    if a.get("batch_ids"):
+        import torch
+        if a.get("n", 1) != 1 or a.get("return_ids") is not True:
+            raise ValueError("batch_ids requires n=1 and return_ids=True")
+        messages = [[dict(role="user", content=p)] if isinstance(p, str) else p for p in a["prompts"]]
+        device = torch.device(ctx.model.device)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        replies = pol.batch_ids(messages, int(a["max_new_tokens"]))
+        peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0
+        for i, r in enumerate(replies):
+            r.update(prompt=i, sample=0, ids_sha256=nm_orders.sha256_ids(r["prompt_ids"] + r["sampled_ids"]))
+        return dict(samples=replies, cut_at_cap=sum(s["cut"] for s in replies), n=len(replies),
+                    peak_cuda_bytes=peak), None
     out = []
     for i, p in enumerate(a["prompts"]):
         msgs = [dict(role="user", content=p)] if isinstance(p, str) else p
         for k in range(int(a.get("n", 1))):
-            r = pol.reply(msgs, int(a["max_new_tokens"]))
+            r = pol.reply(msgs, int(a["max_new_tokens"]), return_ids=a.get("return_ids", False))
+            if a.get("return_ids"):
+                r["ids_sha256"] = nm_orders.sha256_ids(r["prompt_ids"] + r["sampled_ids"])
             out.append(dict(prompt=i, sample=k, **r))
     return dict(samples=out, cut_at_cap=sum(s["cut"] for s in out), n=len(out)), None
+
+
+def _generate_exact(unit, ctx):
+    a = unit["args"]
+    allowed = {"prompt_ids", "prompt_ids_sha256", "max_new_tokens", "return_ids", "n", "temperature", "backend"}
+    n = a.get("n", 1)
+    if (set(a) - allowed or a.get("return_ids") is not True or type(n) is not int or n != 1
+            or a.get("backend", "hf") != "hf"):
+        raise ValueError("exact generation requires singleton base HF generation with return_ids=True")
+    bank = getattr(ctx, "lora_bank", None)
+    hooks = getattr(ctx, "_hooks", None)
+    if (getattr(bank, "active", None) is not None or getattr(bank, "_handles", ())
+            or getattr(hooks, "_active", ()) or getattr(hooks, "_handles", ())):
+        raise ValueError("exact generation requires a base model without active adapters or hooks")
+    prefix, cap = a.get("prompt_ids"), a.get("max_new_tokens")
+    if (not isinstance(prefix, list) or not 1 <= len(prefix) < 16384
+            or any(type(token) is not int for token in prefix)):
+        raise ValueError("exact prompt_ids must be a bounded, nonempty list of integers")
+    if type(cap) is not int or cap < 1 or len(prefix) + cap > 16384:
+        raise ValueError("exact prompt and continuation must fit the 16384-token context")
+    model, tok = ctx.model, ctx.tok
+    cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    model_limit = getattr(cfg, "max_position_embeddings", None)
+    tokenizer_limit = getattr(tok, "model_max_length", None)
+    if (type(model_limit) is not int or len(prefix) + cap > model_limit
+            or (type(tokenizer_limit) is int and 0 < tokenizer_limit < len(prefix) + cap)):
+        raise ValueError("exact prompt and continuation must fit the model and tokenizer context")
+    vocabulary = set(tok.get_vocab().values())
+    embedding_size = model.get_input_embeddings().num_embeddings
+    if any(token not in vocabulary or not 0 <= token < embedding_size for token in prefix):
+        raise ValueError("exact prompt token outside tokenizer or model vocabulary")
+    digest = a.get("prompt_ids_sha256")
+    if digest != nm_orders.sha256_ids(prefix):
+        raise ValueError("exact prompt_ids_sha256 does not match")
+    policy = AG.HFPolicy(model, tok, seed=int(unit.get("seed", 0)), temperature=float(a.get("temperature", 0.7)))
+    reply = policy.reply_ids(prefix, cap)
+    sample = dict(prompt=0, sample=0, **reply, prompt_ids_sha256=digest,
+                  ids_sha256=nm_orders.sha256_ids(prefix + reply["sampled_ids"]))
+    config = getattr(policy.model, "generation_config", None)
+    eos = getattr(config, "eos_token_id", None)
+    if eos is None:
+        eos = policy.tok.eos_token_id
+    stops = list(eos) if isinstance(eos, (list, tuple)) else [eos]
+    settings = dict(eos_token_ids=stops, top_k=getattr(config, "top_k", None),
+                    temperature=policy.temperature, top_p=policy.top_p,
+                    pad_token_id=policy.tok.pad_token_id or policy.tok.eos_token_id)
+    return dict(samples=[sample], cut_at_cap=int(sample["cut"]), n=1, seed=policy.seed,
+                generation_settings=settings), None
 
 
 def op_agent_episode(unit, ctx):
@@ -92,12 +211,6 @@ def _forward_acts(ctx, texts, layers, neurons):
             ctx.model(ids)
         rows.append({L: rec.act(L)[0].float().cpu() for L in layers})
     return rows, layers, cols
-
-
-def _sha256_ids(ids):
-    """sha256 of a list of token ids, as the sandbox computes it for a record unit's inputs."""
-    import hashlib
-    return hashlib.sha256(",".join(str(int(i)) for i in ids).encode()).hexdigest()
 
 
 def span_reduction(layers, spans, last, poles=False):
@@ -161,71 +274,130 @@ def span_reduction(layers, spans, last, poles=False):
     return SpanReduction()
 
 
+@contextlib.contextmanager
+def _resid_into(ctx, layers, reduction):
+    """Feed the residual stream after each of ``layers`` (what ``hooks.record_resid`` keeps, but reduced on the spot, and in every
+    chunk of a chunked forward) into ``reduction``. Reads only."""
+    seen, handles = {}, []
+
+    def hook(layer):
+        def read(mod, inp, out):
+            h = out[0] if isinstance(out, tuple) else out
+            reduction._add("act", layer, seen.get(layer, 0), h)
+            seen[layer] = seen.get(layer, 0) + h.shape[1]
+        return read
+    try:
+        for x in layers:
+            handles.append(ctx.hooks.base.layers[x].register_forward_hook(hook(x)))
+        yield
+    finally:
+        for h in handles:
+            h.remove()
+
+
 def _is_oom(e):
     return "out of memory" in str(e).lower() or type(e).__name__ == "OutOfMemoryError"
 
 
-def _record_input(ctx, inp, layers, chunk_tokens):
+def _record_input(ctx, inp, layers, chunk_tokens, resid_layers=()):
     """One teacher-forced forward over ``inp['ids']`` with span reductions; a run out of memory retries as a chunked
-    forward with a cache. Returns ({name: [L, I] float32 CPU tensor}, chunked: bool)."""
+    forward with a cache. Returns ({name: [L, I] float32 CPU tensor}, chunked: bool). With ``resid_layers`` the same forward
+    also gives ``resid_<name>`` [len(resid_layers), hidden] for ``inp['resid_spans']`` and ``inp['resid_last']``."""
     t = _torch()
     dev = next(ctx.model.parameters()).device
     ids = [int(i) for i in inp["ids"]]
     spans, last = inp.get("spans") or {}, inp.get("last") or {}
     force = bool(inp.get("force_chunked"))         # tests only: take the chunked path without an OOM
     poles = bool(inp.get("poles"))                 # also the two poles of each span mean
+
+    def reductions():
+        r = span_reduction(layers, spans, last, poles)
+        if not resid_layers:
+            return r, None, contextlib.nullcontext()
+        z = span_reduction(resid_layers, inp.get("resid_spans") or {}, inp.get("resid_last") or {})
+        return r, z, _resid_into(ctx, resid_layers, z)
+
+    def vectors(r, z):
+        return r.vectors() if z is None else dict(r.vectors(), **{f"resid_{k}": v for k, v in z.vectors().items()})
     if not force:
         try:
-            r = span_reduction(layers, spans, last, poles)
-            with t.no_grad(), ctx.hooks.record(layers=layers, into=r):
+            r, z, resid = reductions()
+            with t.no_grad(), ctx.hooks.record(layers=layers, into=r), resid:
                 ctx.hooks.base(input_ids=t.tensor([ids], dtype=t.long, device=dev), use_cache=False)
-            return r.vectors(), False
+            return vectors(r, z), False
         except Exception as e:   # noqa: BLE001  only an out-of-memory error is retried
             if not _is_oom(e):
                 raise
             del e
             if dev.type == "cuda":
                 t.cuda.empty_cache()
-    r = span_reduction(layers, spans, last, poles)
+    r, z, resid = reductions()
     cache = None
-    with t.no_grad(), ctx.hooks.record(layers=layers, into=r):
+    with t.no_grad(), ctx.hooks.record(layers=layers, into=r), resid:
         for s in range(0, len(ids), int(chunk_tokens)):
             out = ctx.hooks.base(input_ids=t.tensor([ids[s:s + int(chunk_tokens)]], dtype=t.long, device=dev),
                                  past_key_values=cache, use_cache=True)
             cache = out.past_key_values
     del cache
-    return r.vectors(), True
+    return vectors(r, z), True
+
+
+_sha256_ids = nm_orders.sha256_ids
+
+
+def _own_part(name, why):
+    """A callable of the project's own ops file that a shared op can use when an order asks for it."""
+    part = getattr(_project_ops(), name, None)
+    if part is None:
+        raise ValueError(f"{why}: this project's ops file (nm_study_ops.py) has no {name}()")
+    return part()
 
 
 def op_record_ids(unit, ctx):
     """Additive: the ``record`` op over given token ids. ``args``: inputs [{id, ids, sha256, spans {name:
-    [lo, hi)}, last {name: position}, poles}], layers (default all), chunk_tokens (the chunked retry, default 2048), dtype
+    [lo, hi)}, last {name: position}, poles, logit_ids (optional: their logits at the last position, in the row)}], layers (default all), chunk_tokens (the chunked retry, default 2048), dtype
     (float16). Each input's sha256 (``_sha256_ids``) is checked first; a mismatch, a forward that fails twice or a
     non-finite value marks that input not ok and keeps no arrays for it. Arrays ``<input id>__<name>`` [L, I] (every
-    neuron of each layer). The host never holds the full [tokens, I] activations of all layers: each layer is reduced on
+    neuron of each layer). Opt-in: ``resid_layers`` in ``args``, with ``resid_spans`` {name: [lo, hi)} and ``resid_last`` {name: position}
+    in an input, also keeps the residual stream after those layers from the same forward, as ``<input id>__resid_<name>`` [layers, hidden]
+    (a value too large for float16 makes that array float32, named in the row's ``resid_float32``). The host never holds the full [tokens, I] activations of all layers: each layer is reduced on
     its own device in the hook."""
     import numpy as np
     t = _torch()
     a = unit["args"]
     layers = list(range(ctx.hooks.n_layers)) if a.get("layers") is None else [int(x) for x in a["layers"]]
     dt = np.float16 if a.get("dtype", "float16") == "float16" else np.float32
+    resid_layers = list(a.get("resid_layers") or [])
     rows, arrays = [], {}
     for inp in a["inputs"]:
         iid = str(inp["id"])
         if "__" in iid:
             raise ValueError(f"input id {iid!r} may not hold '__'")
         row = dict(id=iid, n_tokens=len(inp["ids"]), spans=inp.get("spans") or {}, last=inp.get("last") or {},
-                   sha_ok=_sha256_ids(inp["ids"]) == inp["sha256"], ok=False, chunked=False, error=None, nonfinite=0)
+                   sha_ok=nm_orders.sha256_ids(inp["ids"]) == inp["sha256"], ok=False, chunked=False, error=None, nonfinite=0)
+        if resid_layers:
+            row.update(resid_spans=inp.get("resid_spans") or {}, resid_last=inp.get("resid_last") or {}, resid_float32=[])
         t0 = time.time()
         if row["sha_ok"]:
             try:
-                vecs, row["chunked"] = _record_input(ctx, inp, layers, int(a.get("chunk_tokens", 2048)))
+                nm_orders.check_resid(inp, resid_layers, ctx.hooks.n_layers)
+                vecs, row["chunked"] = _record_input(ctx, inp, layers, int(a.get("chunk_tokens", 2048)), resid_layers)
+                if inp.get("logit_ids"):          # opt-in: the model's own logits for these tokens at the last position
+                    with t.no_grad():
+                        z = ctx.model(t.tensor([[int(i) for i in inp["ids"]]], dtype=t.long, device=next(ctx.model.parameters()).device),
+                                      use_cache=False, logits_to_keep=1).logits[0, -1]
+                    row["logits"] = [float(z[int(i)]) for i in inp["logit_ids"]]
                 bad = sum(int((~t.isfinite(v)).sum()) for v in vecs.values())
                 row["nonfinite"] = bad
                 if bad == 0:
                     for k, v in vecs.items():
-                        arrays[f"{iid}__{k}"] = v.numpy().astype(dt)
+                        wide = resid_layers and k.startswith("resid_") and float(v.abs().max()) > np.finfo(dt).max
+                        arrays[f"{iid}__{k}"] = v.numpy().astype(np.float32 if wide else dt)
+                        if wide:
+                            row["resid_float32"].append(k)
                     row["ok"] = True
+                if inp.get("sample_check") is not None:     # opt-in: were these tokens drawn as we ask? One more forward
+                    row["sample_check"] = _own_part("sample_check", "an input asks for sample_check").score_row(ctx.model, ctx.hooks.base, inp["ids"], **inp["sample_check"])
             except Exception as e:   # noqa: BLE001  the input is dropped and named; the unit goes on
                 row["error"] = f"{type(e).__name__}: {e}"[:500]
         row["seconds"] = round(time.time() - t0, 3)
@@ -234,9 +406,12 @@ def op_record_ids(unit, ctx):
                 n_ok=sum(r["ok"] for r in rows), n_inputs=len(rows), n_tokens=sum(r["n_tokens"] for r in rows),
                 health=dict(sha_mismatch=sum(not r["sha_ok"] for r in rows), failed=sum(r["sha_ok"] and not r["ok"] for r in rows),
                             nonfinite=sum(r["nonfinite"] for r in rows), chunked=sum(r["chunked"] for r in rows)))
+    if resid_layers:
+        meta["resid_layers"] = resid_layers
     return meta, arrays or None
 
 
+@_with_adapter
 def op_record(unit, ctx):
     """Teacher-forced pass that keeps activations. ``args``: texts, layers or neurons, reduce (max | mean | last |
     none). ``none`` keeps every position (arrays ``t<i>_L<layer>``); the others keep [n_texts, k] per layer. Position 0
@@ -493,7 +668,20 @@ def op_score_text(unit, ctx):
     return dict(neurons=list(a["neurons"]), scores=scores), None
 
 
-BATCH_OPS = {}
+def _draw():
+    if __package__:
+        from . import nm_draw
+    else:
+        import nm_draw
+    return nm_draw
+
+
+def batch_draw(units, ctx, emit):
+    """Many chat replies from the pinned vLLM server, with exact token ids (host/nm_draw.py)."""
+    return _draw().run_units(units, ctx, emit)
+
+
+BATCH_OPS = {"draw": batch_draw}
 
 
 def _single(batch_fn):
@@ -507,9 +695,16 @@ def _single(batch_fn):
     return op
 
 
+def op_draw(unit, ctx):
+    """The one-unit form of the batch op ``draw``."""
+    return _single(batch_draw)(unit, ctx)
+
+
 OPS = {"echo": op_echo, "generate": op_generate, "agent_episode": op_agent_episode, "record": op_record,
-       "ablate": op_ablate, "steer": op_steer, "score_text": op_score_text, "trace": op_trace}
+       "ablate": op_ablate, "steer": op_steer, "score_text": op_score_text, "trace": op_trace,
+       "draw": op_draw}
 BUILTIN = frozenset(OPS)
+BEFORE_UNIT = []  # what a project's own ops file wants called before each unit (say, to stop a server that holds the card)
 PLUGINS = {}     # module name -> module, once its ops are in the tables
 
 
@@ -533,19 +728,25 @@ def load_plugins(names, paths=None):
             sp.loader.exec_module(mod)
         else:
             mod = importlib.import_module(name)
-        single = dict(getattr(mod, "EXP_OPS", None) or {})
-        batch = dict(getattr(mod, "EXP_BATCH_OPS", None) or {})
-        if not single and not batch:
-            raise ValueError(f"op module {name!r} defines neither EXP_OPS nor EXP_BATCH_OPS")
-        for op in list(single) + list(batch):
-            if op in OPS or op in BATCH_OPS or op in added:
-                raise ValueError(f"op module {name!r}: the op {op!r} is already defined")
-            added.append(op)
-        OPS.update(single)
-        for op, fn in batch.items():
-            BATCH_OPS[op] = fn
-            OPS[op] = _single(fn)
+        added += _add_tables(mod, name)
         PLUGINS[name] = mod
+    return added
+
+
+def _add_tables(mod, name):
+    single = dict(getattr(mod, "EXP_OPS", None) or {})
+    batch = dict(getattr(mod, "EXP_BATCH_OPS", None) or {})
+    if not single and not batch:
+        raise ValueError(f"op module {name!r} defines neither EXP_OPS nor EXP_BATCH_OPS")
+    added = []
+    for op in list(single) + list(batch):
+        if op in OPS or op in BATCH_OPS or op in added:
+            raise ValueError(f"op module {name!r}: the op {op!r} is already defined")
+        added.append(op)
+    OPS.update(single)
+    for op, fn in batch.items():
+        BATCH_OPS[op] = fn
+        OPS[op] = _single(fn)
     return added
 
 
@@ -578,17 +779,57 @@ def _wrap(unit, res, t0, error=None):
     return res
 
 
+def _npz(arrays):
+    import io
+    import numpy as np
+    buf = io.BytesIO()
+    np.savez(buf, **arrays)
+    return buf.getvalue()
+
+
 def _put(ctx, u, res, arrays):
     if arrays:
-        import io
-        import numpy as np
-
-        def save(fh, arrays=arrays):
-            buf = io.BytesIO()
-            np.savez(buf, **arrays)
-            fh.write(buf.getvalue())
-        ctx.write(f"{u['part']}.npz", save)
+        ctx.write(f"{u['part']}.npz", _npz(arrays))
     ctx.write(f"{u['part']}.json", res)
+
+
+class Packer:
+    """Many units' files in one result file, so the sender makes one download, not two a unit (order args ``pack``: {mb, seconds}).
+    A pack is a plain zip, nothing compressed: ``index.json`` ({files: [{name, bytes, sha256}]}), then the files, byte for byte
+    what ``_put`` writes. It goes out when the next unit would not fit in ``mb``, or ``seconds`` after the last one."""
+
+    def __init__(self, ctx, mb, seconds):
+        self.ctx, self.files, self.size, self.at = ctx, [], 0, time.time()
+        self.max, self.seconds = min(int(float(mb) * 2 ** 20), ctx.max_bytes() - 2 ** 20), float(seconds)
+        self.k = 1000 * int(ctx.restarts)          # a rerun of the order never reuses a name the sender has read
+
+    def put(self, u, res, arrays):
+        files = ([(f"{u['part']}.npz", _npz(arrays))] if arrays else []) + [(f"{u['part']}.json", self.ctx.encode(res))]
+        n = sum(len(b) for _, b in files)
+        if n > self.max:                           # too big to share a file: written alone, under the usual limit
+            for name, b in files:
+                self.ctx.write(name, b)
+            return
+        if self.size + n > self.max:
+            self.flush()
+        self.files += files
+        self.size += n
+        if time.time() - self.at >= self.seconds:
+            self.flush()
+
+    def flush(self):
+        import io
+        import json
+        import zipfile
+        if self.files:
+            index = dict(files=[dict(name=n, bytes=len(b), sha256=nm_orders.sha256_bytes(b)) for n, b in self.files])
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+                for name, b in [("index.json", json.dumps(index)), *self.files]:
+                    z.writestr(name, b)
+            self.k += 1
+            self.ctx.write(nm_orders.PACK_PART % self.k + ".npz", buf.getvalue())
+        self.files, self.size, self.at = [], 0, time.time()
 
 
 def run_batch(op, units, ctx, raise_errors=False, put=None):
@@ -626,22 +867,64 @@ def exp_ops(order, ctx):
     load_plugins(_cfg_plugins(ctx))
     raise_errors = bool(a.get("raise_errors"))
     n = [0]
+    pack = Packer(ctx, **a["pack"]) if a.get("pack") else None
 
     def put(u, res, arrays):
-        _put(ctx, u, res, arrays)
+        if pack and u["op"] not in BATCH_OPS:      # a batch op's units can be minutes apart: each is sent at once
+            pack.put(u, res, arrays)
+        else:
+            _put(ctx, u, res, arrays)
         n[0] += 1
         ctx.status(stage="exp_ops", done=n[0], total=len(units))
     batched = set()
-    for u in units:
-        if u["op"] in BATCH_OPS:
-            if u["op"] not in batched:
-                batched.add(u["op"])
-                run_batch(u["op"], [x for x in units if x["op"] == u["op"]], ctx, raise_errors, put)
-            continue
-        if _cut(ctx):
-            return                    # the rest have no result file; the pool puts them back
-        res, arrays = run_unit(u, ctx, raise_errors)
-        put(u, res, arrays)
+    try:
+        for u in units:
+            for fn in BEFORE_UNIT:
+                fn(u, ctx)
+            if u["op"] in BATCH_OPS:
+                if u["op"] not in batched:
+                    batched.add(u["op"])
+                    run_batch(u["op"], [x for x in units if x["op"] == u["op"]], ctx, raise_errors, put)
+                continue
+            if _cut(ctx):
+                break                     # the rest have no result file; the pool puts them back
+            res, arrays = run_unit(u, ctx, raise_errors)
+            put(u, res, arrays)
+    finally:
+        if pack:
+            pack.flush()                  # also when a unit raised: the finished rows before it are not lost, and it alone is blamed
 
 
 HANDLERS = {"exp_ops": exp_ops}
+
+
+def _project_ops():
+    """A project's own ops file, or None: ``nm_study_ops.py`` beside this file on the host, the profile's ``host_ops`` on the machine that sends the work."""
+    if __package__:
+        from ..common import project
+        fn = project.current().extra("host_ops")
+        return fn() if fn else None
+    try:
+        import nm_study_ops
+    except ModuleNotFoundError as e:
+        if e.name != "nm_study_ops":        # the file is there, and something it needs is not
+            raise
+        return None
+    return nm_study_ops
+
+
+def _add_project_ops(mod):
+    """``mod``: EXP_OPS and EXP_BATCH_OPS as in a study's op file; NOT_YET, shared ops this project does not offer; ``before_unit(unit, ctx)``, called before each unit."""
+    global BUILTIN
+    if mod is None:
+        return
+    for op in getattr(mod, "NOT_YET", ()):
+        OPS.pop(op)
+        BATCH_OPS.pop(op, None)
+    _add_tables(mod, mod.__name__)
+    if hasattr(mod, "before_unit"):
+        BEFORE_UNIT.append(mod.before_unit)
+    BUILTIN = frozenset(OPS)
+
+
+_add_project_ops(_project_ops())

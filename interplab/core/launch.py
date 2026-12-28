@@ -1,16 +1,11 @@
-"""Launch a job on a rented GPU, fetch its result files as they land, and report status.
+"""Launch a spec on a rented GPU, fetch its shards as they land, and report status.
 
-This is the low-level launcher. A study does not call it by hand: ``interplab.exp run --backend lambda`` builds the
-command (``interplab/infra/gpu_session.py``, ``launch_command``), with the setup line, the job's commands and the fetch
-patterns taken from the host config.
-
-  python -m interplab.core.launch start --allow-launch --spec SPEC.json --session DIR --types gpu_1x_a10 [...]
-         [--max-minutes 120]
+  python -m interplab.core.launch start --spec SPEC.json --session DIR [--types gpu_1x_h100_sxm5 ...] [--max-minutes 120]
          [--upload big_train_data.jsonl] [--upload-binary checkpoint.npz] [--regions us-east-1]
-         [--wait-capacity 180 [--poll-seconds 5] [--max-instances N] [--max-hourly-usd USD] [--launch-mode direct|child]]
+         [--wait-capacity 180 [--poll-seconds 5] [--max-instances 6] [--max-hourly-usd USD] [--launch-mode direct|child]]
       Builds DIR/job (runner.py, spec.json, the small files the spec lists under "files"), then starts three
       detached processes (setsid, so stopping this shell cannot kill them): the Lambda session (launch -> run
-      the job's commands -> retrieve -> terminate), its watchdog (hard deadline), and the side fetcher.
+      train/scan/finish -> retrieve -> terminate), its watchdog (hard deadline), and the side fetcher.
       With --wait-capacity M it first checks every --poll-seconds (default 5) for up to M minutes until one of
       --types has capacity. Single GPUs free up for seconds at a time, so poll fast. Nothing is billed while it
       waits, and --max-minutes still counts from the launch request.
@@ -27,9 +22,8 @@ patterns taken from the host config.
   python -m interplab.core.launch fetch --session DIR      the side fetcher (normally started by `start`)
   python -m interplab.core.launch status --session DIR     receipt, phase, progress, fetched files
 
-Results land in DIR/out (final retrieval) and DIR/early (files fetched during the run). Needs LAMBDA_CLOUD_API.
-No credentials go to the host. The three processes run on THIS machine: if it stops, nothing on the host ends the
-instance, so check the provider's instance list after a restart (docs/GPU.md, "If your machine restarts").
+Results land in DIR/out (final retrieval) and DIR/early (shards fetched during the run).
+Needs LAMBDA_CLOUD_API. No credentials go to the host.
 """
 import argparse
 import contextlib
@@ -42,21 +36,26 @@ import sys
 import tempfile
 import time
 
-from interplab.common import paid
+from interplab.common import env as cenv
+from interplab.common import paid, project
 from interplab.common.cliargs import amount
 from interplab.core import job_util
 from interplab.host import nm_orders
 from interplab.infra.gpu_transport import MAX_INSTANCES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
-SETUP = "true"           # the host setup line when --setup is not given: install nothing
-FETCH = []               # fetch patterns every launch gets; a job names its own with --fetch (the host protocol: nm_*)
-POLL_SECONDS = 5.0       # 2 s is too fast; Lambda allows about 1 request/s per account
+ROOT = project.current().root()      # child processes start here: `python -m <project>...` must find the project
+_JOB = project.current().extra("launch_job")       # the project's own default job (a module), used when a launch names no --run, --setup or --types; the kit has none
+SETUP = _JOB.SETUP if _JOB else "true"
+FETCH = _JOB.FETCH if _JOB else []
+DEFAULT_TYPES = _JOB.DEFAULT_TYPES if _JOB else None
+ACK = _JOB.ACK if _JOB else ()       # .npz shards of these kinds are acknowledged to the host once fetched
+POLL_SECONDS = 5.0       # Lambda allows about 1 request/s per account
 MAX_BACKOFF_S = 30.0     # a 429 or failed read doubles the pause up to this; a good read resets it
 POLL_TIMEOUT_S = 10      # one capacity read; a hung read must not hold the shared lock for a minute
-COUNT_EVERY_S = 60       # the live-instance count (for the instance limit) is refreshed this often during the wait, not at launch time
-CAPACITY_CACHE = "INTERPLAB_CAPACITY_CACHE"   # env: path of the shared capacity snapshot (default in the temp dir)
+COUNT_EVERY_S = 60       # the live-instance count is refreshed this often during the wait, not at launch time
+SILENT_ENV = project.current().env("NOTEBOOK_SILENT_MINUTES")   # env: end a host that is active this long with no notebook answer (off unless set; ``silent_limit``)
+CAPACITY_CACHE = project.current().env("CAPACITY_CACHE")   # env: path of the shared capacity snapshot (default in the temp dir)
 
 
 def _receipt(state):
@@ -91,6 +90,7 @@ def launch_slot(state, limit, *, read=None, path=None, timing=None):
                 timing.emit("slot_check_end", allowed=False, reason="lock_busy")
             yield False
             return
+        claim = board = None
         try:
             rows = read()
             if timing is not None:
@@ -112,6 +112,16 @@ def launch_slot(state, limit, *, read=None, path=None, timing=None):
                     retained.append(previous)
                     unlisted += receipt.get("instance_id") not in live
             allowed = len(live) + unlisted < limit
+            claim = None
+            if allowed:     # opt-in GPU board: the other sessions' launches count too, claimed in the same step
+                board = _board()
+                if board is not None:
+                    try:
+                        claim = board.claim_launch(cenv.get("GPU_BOARD_STEP") or os.path.basename(os.path.normpath(state)),
+                                                   rows=rows)
+                    except Exception as error:   # BoardRefused: the limit; BoardError: no push; either way no launch
+                        print("gpu board refused the launch:", str(error)[:200], flush=True)
+                        allowed = False
             if allowed:
                 retained.append(os.path.abspath(state))
             temporary = path + "." + str(os.getpid()) + ".tmp"
@@ -122,17 +132,29 @@ def launch_slot(state, limit, *, read=None, path=None, timing=None):
             if timing is not None:
                 timing.emit("slot_check_end", allowed=False, error_type=type(error).__name__)
             print("launch slot unavailable:", type(error).__name__, flush=True)
+            if claim is not None:
+                board.release(claim_id=claim["claim_id"], why="local slot record failed")
             yield False
             return
         if timing is not None:
             timing.emit("slot_check_end", allowed=allowed, live_instances=len(live), unlisted_reservations=unlisted)
-        yield allowed
+        try:
+            yield allowed
+        finally:
+            if claim is not None:
+                project.current().extra("gpu_board").finish_launch(board, claim, _receipt(state), step=os.path.basename(os.path.normpath(state)))
+
+
+def _board():
+    """The project's shared GPU board, or None: the project has none, or it is off (``--no-board`` or the setting ``GPU_BOARD=off``)."""
+    gpu_board = project.current().extra("gpu_board")
+    return gpu_board.board_or_none() if gpu_board and gpu_board.enabled() else None
 
 
 def start_watchdog(state):
     """Acknowledge an independent cleanup process before any launch POST."""
     ready = os.path.join(state, "watchdog_ready.json")
-    process = detached([sys.executable, "-m", "interplab.infra.lambda_session", "watchdog",
+    process = detached([sys.executable, "-m", project.current().module("infra.lambda_session"), "watchdog",
                         "--state", state, "--ready-file", ready],
                        os.path.join(state, "watchdog.log"), handle=True)
     end = time.monotonic() + 15
@@ -161,7 +183,7 @@ def detached(cmd, log_path, handle=False):
 
 
 def _tm(event, note, **kw):
-    """Telemetry for the capacity wait; never raises and writes only when INTERPLAB_EVENTS is set."""
+    """Telemetry for the capacity wait; never raises and writes only when NM_EVENTS is set."""
     try:
         from interplab.common import telemetry
         telemetry.emit(event, actor="controller", phase="wait_capacity", wait="capacity", note=note, **kw)
@@ -174,7 +196,7 @@ class CapacityReadError(RuntimeError):
 
 
 def capacity_cache_path():
-    return os.environ.get(CAPACITY_CACHE) or os.path.join(tempfile.gettempdir(), "interplab_lambda_capacity.json")
+    return cenv.get("CAPACITY_CACHE") or os.path.join(tempfile.gettempdir(), f"{project.current().package}_lambda_capacity.json")
 
 
 def read_capacity(max_age, path=None, now=None, fetch=None):
@@ -245,10 +267,10 @@ def wait_capacity(types, minutes, every=POLL_SECONDS, on_capacity=None, tick=Non
 
 
 class InstanceGate:
-    """The limit on GPU instances, checked at launch time without a request in the launch gap: the account's
-    live-instance count, refreshed every `every` seconds during the wait (tick) and read fresh only if the cached one
-    is older than twice that. allows() is False at `limit` or when no count can be read (a launch is never made
-    blind); limit 0 turns the gate off."""
+    """The limit on GPU instances, checked at launch time without a request in the launch gap: the account's live-instance count,
+    refreshed every `every` seconds during the wait (tick) and read fresh only if the cached one is older than twice
+    that. allows() is False at `limit` or when no count can be read (a launch is never made blind); limit 0 turns
+    the gate off."""
 
     def __init__(self, limit, every=COUNT_EVERY_S, count=None, now=None):
         if count is None:
@@ -322,13 +344,24 @@ def launch_direct(a, job, runs, cmd, gate=None, launcher=None, before_post=None)
     return detached(cmd + ["--adopt"], os.path.join(a.session, "launch.log"), handle=True)
 
 
+def silent_limit():
+    """The opt-in silent-host limit in minutes, from the launcher's environment, or None (off, the default). It goes only with the one-request guard: under it the GPU
+    pool also needs its launch limit, so ending a silent host can never bring a second one."""
+    from interplab.infra import lambda_session as ls
+    minutes = ls.silent_minutes(cenv.get("NOTEBOOK_SILENT_MINUTES"))
+    if minutes is not None and not cenv.on("SINGLE_LAUNCH_POST"):
+        raise SystemExit(f"{SILENT_ENV} needs {project.current().env('SINGLE_LAUNCH_POST')}=1: a host it ends must not be replaced")
+    return minutes
+
+
 def start(a):
-    paid.require(getattr(a, "experimental", False))      # first: before any ledger read or network call
-    if not getattr(a, "allow_launch", False):
-        raise SystemExit("refused: a paid launch needs --allow-launch (only the session that holds the user's approval "
-                         "and the ledger reservation launches)")
     if not 1 <= getattr(a, "max_instances", MAX_INSTANCES) <= MAX_INSTANCES:
         raise ValueError("max-instances must be between 1 and the account limit")
+    paid.require(getattr(a, "experimental", False))      # first: before any ledger read or network call
+    if project.current().strict and not getattr(a, "allow_launch", False):
+        raise SystemExit("refused: a paid launch needs --allow-launch (only the session that holds the user's approval "
+                         "and the ledger reservation launches)")
+    silent = silent_limit()
     S = json.load(open(a.spec))
     job = os.path.join(a.session, "job")
     if os.path.exists(os.path.join(a.session, "receipt.json")):
@@ -339,37 +372,41 @@ def start(a):
     for f in S.get("files", []):
         shutil.copy(os.path.join(os.path.dirname(os.path.abspath(a.spec)), f), job)
     for f in a.file:   # extra job files (e.g. a step's own GPU script and data)
-        shutil.copy(f, job)
+        shutil.copy(job_util.shipped(f), job)
     if bool(getattr(a, "file_system", None)) != bool(getattr(a, "fs_region", None)):
         raise SystemExit("--file-system and --fs-region go together")
-    runs = a.run or ["python nm_job.py serve", "python runner.py finish"]
-    from interplab.infra import gpu_session      # the key check of the job folder, the commands and the uploads
-    leaks = gpu_session.launch_key_problems(
-        job, [("--setup", a.setup or SETUP)] + [("--run", r) for r in runs],
-        [os.path.abspath(u) for u in list(a.upload) + list(getattr(a, "upload_binary", None) or [])])
-    if leaks:                                   # before any call to the provider: nothing is rented
-        raise SystemExit("refused: this launch would send a key, or a file that could not be checked, to the host ("
-                         + "; ".join(leaks[:6]) + "). " + gpu_session.KEY_REFUSAL)
-    cmd = [sys.executable, "-m", "interplab.infra.lambda_session", "launch", "--allow-launch", "--experimental",   # both checked above
-           "--job", job, "--state", a.session, "--setup", a.setup or SETUP, "--done-phase", "all_done", "--max-minutes", str(a.max_minutes), "--types", *a.types]
+    runs = a.run or (_JOB.runs(S) if _JOB else ["python nm_job.py serve", "python runner.py finish"])
+    if project.current().strict:
+        from interplab.infra import gpu_session      # the key check of the job folder, the commands and the uploads
+        leaks = gpu_session.launch_key_problems(
+            job, [("--setup", a.setup or SETUP)] + [("--run", r) for r in runs],
+            [os.path.abspath(u) for u in list(a.upload) + list(getattr(a, "upload_binary", None) or [])])
+        if leaks:                                   # before any call to the provider: nothing is rented
+            raise SystemExit("refused: this launch would send a key, or a file that could not be checked, to the host ("
+                             + "; ".join(leaks[:6]) + "). " + gpu_session.KEY_REFUSAL)
+    cmd = [sys.executable, "-m", project.current().module("infra.lambda_session"), "launch", *paid.checked_flags(), "--job", job, "--state", a.session,
+           "--setup", a.setup or SETUP, "--done-phase", "all_done", "--max-minutes", str(a.max_minutes), "--types", *a.types]
     for r in runs:
         cmd += ["--run", r]
     for f in FETCH + a.fetch:
         cmd += ["--fetch", f]
     for u in a.upload:
         cmd += ["--upload", os.path.abspath(u)]
-    for u in getattr(a, "upload_binary", None) or []:   # e.g. a checkpoint to resume from
+    for u in getattr(a, "upload_binary", None) or []:   # e.g. a catalog checkpoint to resume from (neurons)
         cmd += ["--upload-binary", os.path.abspath(u)]
     if a.regions:
         cmd += ["--regions", *a.regions]
-    if getattr(a, "file_system", None):   # attach at launch; region-locked (docs/GPU.md)
+    if getattr(a, "file_system", None):   # attach at launch; region-locked
         cmd += ["--file-system", a.file_system, "--fs-region", a.fs_region]
     if getattr(a, "max_hourly_usd", None) is not None:
         cmd += ["--max-hourly-usd", str(a.max_hourly_usd)]
+    if silent is not None:
+        cmd += ["--notebook-silent-minutes", f"{silent:g}"]
     json.dump(dict(spec=a.spec, run=getattr(a, "run", None), setup=getattr(a, "setup", None), file=getattr(a, "file", None),
                    fetch=a.fetch, upload=getattr(a, "upload", None), types=getattr(a, "types", None),
                    max_minutes=getattr(a, "max_minutes", None), max_hourly_usd=getattr(a, "max_hourly_usd", None),
-                   **({"upload_binary": a.upload_binary} if getattr(a, "upload_binary", None) else {})),
+                   **({"upload_binary": a.upload_binary} if getattr(a, "upload_binary", None) else {}),
+                   **({} if silent is None else {"notebook_silent_minutes": silent})),
               open(os.path.join(a.session, "launch_args.json"), "w"), indent=1)   # how to relaunch this session
     json.dump(a.fetch, open(os.path.join(a.session, "fetch_extra.json"), "w"))
     receipt = os.path.join(a.session, "receipt.json")
@@ -410,7 +447,7 @@ def _start_guarded(a, job, runs, cmd, receipt, watchdog, ensure_watchdog):
             with open(temporary, "w") as stream:
                 json.dump(dict(launch_reserved=True), stream)
             os.replace(temporary, receipt)
-            lp = detached(cmd, os.path.join(a.session, "launch.log"), handle=True)
+            lp = detached(cmd + ["--allow-launch"], os.path.join(a.session, "launch.log"), handle=True)   # this process holds the approval, as in direct mode
         failed = False
         for _ in range(90):   # start the helpers only once an instance exists; a refused launch leaves no orphans
             if os.path.exists(receipt) and json.load(open(receipt)).get("instance_id"):
@@ -444,14 +481,14 @@ def _start_guarded(a, job, runs, cmd, receipt, watchdog, ensure_watchdog):
         lp = launch_direct(a, job, runs, cmd, before_post=ensure_watchdog)
     pids = dict(launch=lp.pid)
     pids["watchdog"] = watchdog.pid
-    pids["fetch"] = detached([sys.executable, "-m", "interplab.core.launch", "fetch", "--session", a.session],
+    pids["fetch"] = detached([sys.executable, "-m", project.current().module("core.launch"), "fetch", "--session", a.session],
                              os.path.join(a.session, "fetch.log"))
     json.dump(pids, open(os.path.join(a.session, "pids.json"), "w"))
     print(json.dumps(pids), open(os.path.join(a.session, "launch.log")).read()[-1500:])
 
 
 def nm_verified(out, got, ok=None):
-    """Result files (``nm_`` names, the host protocol) safe to acknowledge: every nm_ result or checkpoint part that a
+    """Host result files safe to acknowledge: every nm_ result or checkpoint part that a
     fetched index (nm_index_<NNNN>.json: "results", "checkpoints") or checkpoint index (nm_ckpt_<k>_index.json:
     "parts") lists with a sha256 that the local copy matches, plus those indexes themselves. A job's own .py files
     and anything no index vouches for are never acknowledged, so the end-of-run retrieval still fetches them.
@@ -467,7 +504,7 @@ def nm_verified(out, got, ok=None):
             continue
         if not isinstance(doc, dict):
             continue
-        is_index = doc.get("schema") == nm_orders.INDEX_SCHEMA or (n.startswith("nm_ckpt_") and n.endswith("_index.json"))
+        is_index = doc.get("schema") in nm_orders.INDEX_SCHEMAS or (n.startswith("nm_ckpt_") and n.endswith("_index.json"))
         entries = [e for k in ("results", "checkpoints", "parts") for e in (doc.get(k) or []) if isinstance(e, dict)]
         for e in entries:
             name = e.get("name")
@@ -488,8 +525,7 @@ def nm_verified(out, got, ok=None):
 
 
 def fetch(a):
-    """Fetch each finished result file once (the host writes them atomically, so a file that matches a fetch pattern
-    is complete), then tell the host which ones arrived intact (``nm_verified``) so it can delete them."""
+    """Fetch each finished shard once (shards are written atomically, so any file matching FETCH is complete)."""
     import fnmatch
     sys.path.insert(0, ROOT)
     from interplab.infra import lambda_session as ls
@@ -497,11 +533,11 @@ def fetch(a):
     os.makedirs(out, exist_ok=True)
     got = {n for n in os.listdir(out) if not n.startswith(".")}   # a ".<name>.tmp" is a write that never finished
     from interplab.exp import hf_sync
-    min_free = hf_sync.fetch_free_gb() * 1e9   # never fill the disk (a full disk once stopped a run)
+    min_free = hf_sync.fetch_free_gb() * 1e9   # never fill the disk
     extra_p = os.path.join(a.session, "fetch_extra.json")
     pats = FETCH + (json.load(open(extra_p)) if os.path.exists(extra_p) else [])
     s = ls.Session(a.session)
-    acked, nm_ok = [], set()   # acked: written on the first pass too, so a restarted fetcher re-sends it
+    acked, verified, nm_ok = [], {}, set()   # acked: written on the first pass too, so a restarted fetcher re-sends it
     while True:
         s.r = json.load(open(s.path)) if os.path.exists(s.path) else {}
         if s.r.get("termination_verified") or s.r.get("launch_error"):
@@ -511,25 +547,38 @@ def fetch(a):
             inst = s.find() if s.r.get("instance_id") else None
             j = ls.jupyter(inst) if inst else None
             if j:
-                for n in ls.jlist(j):
+                names = ls.jlist(j)
+                s.notebook_answered()
+                for n in names:
                     if ".tmp" in n or not any(fnmatch.fnmatch(n, p) for p in pats):
                         continue
-                    if n in got:
+                    refresh = _JOB is not None and _JOB.refresh(n)      # a file the project's own job keeps rewriting
+                    if n in got and not refresh:
                         continue
-                    if ls.is_taken(out, n):
+                    if not refresh and ls.is_taken(out, n):
                         got.add(n)   # the pool already took this result (an empty early/ file): never fetch it again
                         continue
                     if shutil.disk_usage(out).free < min_free:
                         print(time.strftime("%H:%M:%S"), "disk low; fetching paused", flush=True)
                         break
-                    data = ls.jget(j, n, binary=not n.endswith((".json", ".jsonl", ".log", ".txt")))
-                    tmp = os.path.join(out, f".{n}.tmp")   # whole file or none: the pool takes early/ files as complete
-                    with open(tmp, "wb") as fh:
-                        fh.write(data)
-                    os.replace(tmp, os.path.join(out, n))
-                    print(time.strftime("%H:%M:%S"), "fetched", n, len(data), flush=True)
+                    pack = nm_orders.PACK_RE.match(n)
+                    if pack and not ls.take_turn(out, n):
+                        continue     # the pool is downloading this one: take the next
+                    try:
+                        if pack and ls.is_taken(out, n):
+                            continue
+                        data = ls.jget(j, n, binary=not n.endswith((".json", ".jsonl", ".log", ".txt")))
+                        tmp = os.path.join(out, f".{n}.tmp")   # whole file or none: the pool takes early/ files as complete
+                        with open(tmp, "wb") as fh:
+                            fh.write(data)
+                        os.replace(tmp, os.path.join(out, n))
+                    finally:
+                        if pack:
+                            ls.end_turn(out, n)
+                    if n not in got:
+                        print(time.strftime("%H:%M:%S"), "fetched", n, len(data), flush=True)
                     got.add(n)
-                new_ack = nm_verified(out, got, nm_ok)
+                new_ack = sorted((_JOB.safe(out, got, verified) if _JOB else []) + nm_verified(out, got, nm_ok))
                 if new_ack != acked:   # a file this side wrote, so it may be replaced (job-written files may not)
                     ls.jput(j, "fetched_received.txt", "\n".join(new_ack) + "\n")
                     acked = new_ack
@@ -549,6 +598,8 @@ def status(a):
         p = os.path.join(a.session, d)
         if os.path.isdir(p):
             print(d, sorted(os.listdir(p)))
+    if _JOB:
+        _JOB.status(a.session)
 
 
 def main():
@@ -557,18 +608,17 @@ def main():
     s = sub.add_parser("start")
     s.add_argument("--spec", required=True)
     s.add_argument("--session", required=True)
-    paid.add_flag(s)
-    s.add_argument("--allow-launch", action="store_true",
-                   help="required: says the user approved this spend and the ledger holds the reservation")
-    s.add_argument("--types", nargs="+", required=True,
-                   help="instance types to take, in order of preference; there is no default, so a launch never "
-                        "takes a type (and a price) nobody named")
+    s.add_argument("--types", nargs="+", default=DEFAULT_TYPES, required=DEFAULT_TYPES is None, help="instance types to take, in order of preference")
+    if project.current().strict:
+        paid.add_flag(s)
+        s.add_argument("--allow-launch", action="store_true", help="required: says the user approved this spend and the ledger holds the reservation")
     s.add_argument("--regions", nargs="+", default=None)
     s.add_argument("--max-minutes", type=amount, default=120)
     s.add_argument("--wait-capacity", type=amount, default=0, help="minutes to wait for capacity before launching")
     s.add_argument("--poll-seconds", type=amount, default=POLL_SECONDS, help="seconds between capacity checks")
+    s.add_argument("--no-board", action="store_true", help="turn the GPU board off for this launch (no board claim)")
     s.add_argument("--max-instances", type=int, default=MAX_INSTANCES,
-                   help="maximum live or pending local launches; 1 to the user's limit on GPU instances (settings.json)")
+                   help="maximum live or pending local launches; 1 to the project's limit on GPU instances")
     s.add_argument("--max-hourly-usd", type=amount, default=None,
                    help="reject actual capacity quotes above this ceiling before the launch POST")
     s.add_argument("--launch-mode", choices=["direct", "child"], default="direct",
@@ -577,8 +627,8 @@ def main():
     s.add_argument("--fs-region", default=None, help="that filesystem's region; required with --file-system")
     s.add_argument("--upload", action="append", default=[])
     s.add_argument("--upload-binary", action="append", default=[],
-                   help="binary file sent as parts plus a manifest once Jupyter is up (interplab/host/nm_orders.py)")
-    s.add_argument("--setup", default=None, help="shell line run on the host before the job (default: install nothing)")
+                   help="binary file sent as parts plus a manifest once Jupyter is up (host/nm_orders.py)")
+    s.add_argument("--setup", default=None)
     s.add_argument("--file", action="append", default=[], help="extra file copied into the job dir")
     s.add_argument("--run", action="append", default=[], help="override the job's commands (in order)")
     s.add_argument("--fetch", action="append", default=[], help="extra fetch patterns")
@@ -588,9 +638,10 @@ def main():
     t = sub.add_parser("status")
     t.add_argument("--session", required=True)
     a = ap.parse_args()
-    if a.cmd == "start":
-        paid.require(a.experimental)     # first: before the session folder, a ledger read or any network call
-    os.makedirs(getattr(a, "session"), exist_ok=True)
+    if getattr(a, "no_board", False):
+        os.environ[project.current().env("GPU_BOARD")] = "off"
+    if a.cmd != "start":        # start makes it itself, after its refusals
+        os.makedirs(a.session, exist_ok=True)
     {"start": start, "fetch": fetch, "status": status}[a.cmd](a)
 
 

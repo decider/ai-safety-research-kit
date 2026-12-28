@@ -254,6 +254,16 @@ someone set on getting around them.
 `ledger settle --step ID --usd X --receipt PATH` from the receipts: `chain` prints that line for each study, and
 `warm release` prints the machine's bill.
 
+### Launch limit
+
+`Pool(rows_ahead=N)` (in a study: `hardware.rows_ahead`, 1 to 4) keeps N more batches of units waiting on the host, so the GPU does not wait for each
+download, and sends the files of many units in one download. The saved files are the same. It is off by default and has not been run on a rented GPU yet.
+
+`Pool(max_launches=N)` allows at most N instance allocations for a whole run, across restarts. The count is written to
+`launch_limit.json` in the work folder before each launch request, and a count that cannot be read means no launch. At
+the limit the pool ends with its units left. A launcher that sets `INTERPLAB_SINGLE_LAUNCH_POST=1` (one request, stop on
+any refusal) must also pass `max_launches`, or the pool refuses before anything is rented.
+
 ## 5. Results storage
 
 - **Off unless you pass `--hf-sync PREFIX`** (any backend; the prefix is the whole folder in your dataset, for example `studies/my_study`). It needs both `HF_TOKEN` (write access) and the
@@ -261,10 +271,12 @@ someone set on getting around them.
   prints one warning, **uploads nothing**, and goes on: results stay on this disk. Create the private dataset once with
   `python -m interplab.infra.hf_store create`. The token stays on your machine; the pre-launch check refuses a job that holds one.
 - **Upload.** One batch after each wave and every `--hf-sync-every` (20) units, in one commit. A file counts only when
-  the repo lists it with the local size. `hf_sync.json` holds repo, prefix, and per file sha256, size, commit,
-  `verified`, `evicted`.
+  the repo lists it with the local size. The controller also downloads each non-JSON file and checks its SHA-256.
+  Allow time for one extra download per file and space for one temporary file. Give each run a fresh prefix.
+  The controller saves the size, hash, commit, verification status and readback hash in `hf_sync.json` before it
+  clears the local copy. If the check fails, the source stays local. Use an immutable revision for final restores.
 - **Eviction.** Non-JSON files (arrays) are deleted locally only after verification and after the manifest is
-  written. `--keep-local` keeps them. JSON is never evicted. `Study.load` fetches an evicted file back on demand, checks
+  written. Earlier local files without a readback hash stay until a new sync checks them. `--keep-local` keeps them. JSON is never evicted. `Study.load` fetches an evicted file back on demand, checks
   its sha256, and drops it again once a cache bound (512 MB; `--capture-mb`) is passed.
 - **Commands.** `exp hf-sync SPEC [--hf-sync PREFIX] [--wait S]` uploads what a crash left; `--evict-now` frees disk
   from verified uploads with no network. `--no-hf-sync` is still accepted and changes nothing. Without a prefix, `exp hf-sync` uses `<hf_prefix>/<study id>` (`hf_prefix` in `settings.json` or `INTERPLAB_HF_PREFIX`, default `studies`).

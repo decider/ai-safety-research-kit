@@ -256,7 +256,7 @@ def loader(cfg_settings):
     name = cfg_settings.get("loader_module")
     if not name:
         return _default_loader()
-    if os.environ.get("INTERPLAB_TEST") != "1":
+    if "1" not in (os.environ.get("INTERPLAB_TEST"), os.environ.get("FACTORY_TEST")):
         raise ValueError(f"loader_module {name!r} is for emulated tests only (INTERPLAB_TEST=1)")
     return importlib.import_module(name)
 
@@ -307,6 +307,15 @@ class SharedCtx(nm_job.Ctx):
         return own if self.slot_idle_minutes is None else min(own, float(self.slot_idle_minutes) * 60)
 
     @property
+    def engine_home(self):
+        """Where the vLLM packages are installed: once a host, not once a slot."""
+        return self.base
+
+    def note_engine(self, pid):
+        """Write down a server process group of this slot, so the host can end it whatever happens to the worker."""
+        write(f"{ENGINE}{pid}.json", dict(pid=int(pid), started=proc_start(pid), slot=self.n), self.base)
+
+    @property
     def deadline_unix(self):
         nums = nm_orders.list_numbered(nm_job.names(self.out_dir), nm_orders.DEADLINE_RE)
         own = self.slot_deadline
@@ -339,6 +348,53 @@ class SharedCtx(nm_job.Ctx):
             info.setdefault("first_load", dict(model_reused=self.model_reused, load_seconds=self.load_seconds,
                                                model_serial=self.model_serial))
             write(info_name(self.n), info, self.base)
+
+
+ENGINE = ".engine_"
+
+
+def proc_start(pid):
+    """The process's start time in clock ticks (/proc/<pid>/stat, field 22), or None: with it a reused process id is not taken for the old one."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as fh:
+            return int(fh.read().rpartition(")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def group_alive(pgid):
+    """Any process of the group that still runs (a dead one its parent has not collected yet does not count)."""
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                with open(f"/proc/{p}/stat") as fh:
+                    f = fh.read().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if int(f[2]) == pgid and f[0] not in ("Z", "X"):
+                return True
+    return False
+
+
+def stop_engines(base=None, wait_s=60.0):
+    """End every server process group a slot wrote down (vLLM runs in its own group, so it outlives a crashed or killed worker and keeps the card). Returns the ids ended."""
+    b, ended = base or BASE, []
+    for name in sorted(n for n in os.listdir(b) if n.startswith(ENGINE)):
+        doc = read(name, None, b) or {}
+        pid = doc.get("pid")
+        now = proc_start(pid) if pid else None
+        if pid and (now is None or now == doc.get("started")) and group_alive(pid):       # now None: the leader is gone, and its children may still hold the card
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+            t0 = time.time()
+            while group_alive(pid) and time.time() - t0 < wait_s:
+                time.sleep(0.2)
+            ended.append(pid)
+            event("engine_ended", b, pid=pid, slot=doc.get("slot"), gone=not group_alive(pid))
+        os.remove(os.path.join(b, name))
+    return ended
 
 
 def fresh_modules(base=None):
@@ -375,7 +431,7 @@ def run_slot(n, cache, base=None):
     d = slot_dir(acc["slot"], b)
     extra = dict(model_reused=None, load_seconds=None, swap=None, prefetch_wait_s=None, resumed=resumed)
     try:
-        cfg = nm_config.load(os.path.join(d, "host_config.json"), test=False)
+        cfg = nm_config.load(nm_config.find(d), test=False)
         job = nm_job.read_json("job.json", {}, d)
         key = model_identity(cfg)
         info = read(info_name(n), {}, b)
@@ -391,6 +447,7 @@ def run_slot(n, cache, base=None):
         extra["swap"] = swap
         extra["prefetch_wait_s"] = wait_prefetch(n, b, float(cfg["job.prefetch_tries"]) * float(cfg["job.prefetch_timeout_s"]) + 60)
         fresh_modules(b)
+        stop_engines(b)   # one a crashed or killed worker left behind
         cache.ld.free()   # the last study's module state (a LoRA bank, a cached matrix) goes now, not at the next gc
         slot_deadline = float(st["started_unix"]) + float(req.get("max_minutes") or 60) * 60
         ctx = SharedCtx(cfg, job, float(st["started_unix"]), d, cache, slot_deadline, b, n,
@@ -411,6 +468,7 @@ def run_slot(n, cache, base=None):
         extra["traceback"] = traceback.format_exc()[-3000:]
         if cache.model is not None and cache.changed():
             cache.release("slot error with hooks on the model")
+    extra["engines_ended"] = len(stop_engines(b))   # before the slot counts as over: its time and the card are this study's until here
     try:
         os.remove(os.path.join(b, ".shared_current.json"))
     except OSError:
@@ -494,9 +552,9 @@ class Supervisor:
         os.makedirs(parent, exist_ok=True)
         tmp = d + ".tmp"
         os.makedirs(tmp, exist_ok=True)
-        nm_orders.atomic_write(os.path.join(tmp, "host_config.json"), req["config"])
+        nm_orders.atomic_write(os.path.join(tmp, os.path.basename(req.get("config_name") or "phase1.json")), req["config"])
         nm_orders.atomic_write(os.path.join(tmp, "job.json"), json.dumps(req["job"], sort_keys=True))
-        cfg = nm_config.load(os.path.join(tmp, "host_config.json"), test=False)
+        cfg = nm_config.load(nm_config.find(tmp), test=False)
         if cfg.hash != req.get("config_hash"):
             raise ValueError(f"config hash {cfg.hash} differs from the request's {req.get('config_hash')}")
         st = os.stat(self.b)   # the Jupyter server writes as the job dir's owner, so the slot dir must be its too
@@ -550,7 +608,7 @@ class Supervisor:
     def _start_prefetch(self, n, k):
         acc = read(accepted_name(n), {}, self.b)
         try:
-            cfg = nm_config.load(os.path.join(slot_dir(acc["slot"], self.b), "host_config.json"), test=False)
+            cfg = nm_config.load(nm_config.find(slot_dir(acc["slot"], self.b)), test=False)
         except Exception:   # noqa: BLE001
             return
         pin = cfg.model_pin()
@@ -595,8 +653,8 @@ class Supervisor:
         n = int(cur["n"])
         d = slot_dir(cur["slot"], self.b)
         try:
-            cfg = nm_config.load(os.path.join(d, "host_config.json"), test=False)
-            nm_job.record_crash(rc, d, int(cfg["job.max_restarts"]))
+            cfg = nm_config.load(nm_config.find(d), test=False)
+            nm_job.record_crash(rc, d, int(nm_config.first(cfg, "job.max_restarts", "catalog.max_restarts")))
         except Exception:   # noqa: BLE001
             pass
         crashes = read(".shared_crashes.json", {}, self.b)

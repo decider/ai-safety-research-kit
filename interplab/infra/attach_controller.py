@@ -65,6 +65,7 @@ def main():
     elif r["deadline_unix"] > cap_deadline and not a.allow_over_cap:
         print(time.strftime("%H:%M:%S"), f"receipt deadline is past the ${a.max_usd} cap; using the cap deadline", flush=True)
     ok = False
+    why_not = "stopped_at_deadline"
     closed = False
     waiting = None   # the quiet wait last announced: "instance" or "jupyter"
     try:
@@ -100,6 +101,11 @@ def main():
                     continue
                 waiting = None
                 st = json.loads(ls.jget(j, "status.json"))
+                s.notebook_answered()
+                if st.get("phase") == ls.BOOT_FAILED:
+                    print(time.strftime("%H:%M:%S"), "the host did not set up:", st.get("error"), flush=True)
+                    why_not = ls.BOOT_FAILED
+                    break
                 if st.get("phase") == a.done_phase:
                     ok = True
                     print(time.strftime("%H:%M:%S"), "done phase reached", flush=True)
@@ -131,7 +137,7 @@ def main():
     finally:
         if not closed:
             s.r = json.load(open(s.path))
-            s.terminate("completed" if ok else "stopped_at_deadline")
+            s.terminate("completed" if ok else why_not)
 
 
 if __name__ == "__main__":

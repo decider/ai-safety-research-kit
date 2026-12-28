@@ -20,8 +20,8 @@ helpers (controller, watchdog, side fetcher) and goes on. Units already done are
 
 The experiment adapter (what an experiment provides; ``PoolAdapter`` below is the base class)
 ---------------------------------------------------------------------------------------------
-``--adapter pkg.module:Name`` names a class, a function that returns the adapter, or an object. A class or function is called
-with ``--adapter-arg KEY=VALUE`` pairs as keyword arguments (values parse as JSON when they can). The result offers:
+``--adapter pkg.module:Name`` names a class, a factory function or an object. A class or function is called with
+``--adapter-arg KEY=VALUE`` pairs as keyword arguments (values parse as JSON when they can). The result offers:
 
 - ``kind``: the order kind the host's handler serves (a name ``nm_orders`` accepts, e.g. ``"generate"``).
 - ``cfg() -> config``: the host job's config (``nm_config.Config``: ``.hash``, ``["job.handler_modules"]``, ``.write``).
@@ -49,9 +49,9 @@ Guarantees
   the units that were still running. When the order's index arrives, every fetched file is checked against its sha256
   (``Handshake.poll``, with ``result_path`` pointing into the unit's folder) and refetched on a mismatch.
 - **Capacity.** The watcher starts a launch attempt (``HostSession.open``, so recorded before launch, the instance-limit
-  check against ``max_gpu_instances``, ``launch.py --wait-capacity`` polling every 5 s) for each missing GPU up to
-  ``max_gpus``. The first GPU always launches when there is work; an extra one only if more than ``--min-work-minutes``
-  of unclaimed work is left after one batch for each GPU still booting. ``max_gpus.json`` is re-read every tick.
+  check, ``launch.py --wait-capacity`` polling every 5 s) for each missing GPU up to ``max_gpus``. The first GPU always
+  launches when there is work; an extra one only if more than ``--min-work-minutes`` of unclaimed work is left after one
+  batch for each GPU still booting. ``max_gpus.json`` is re-read every tick.
 - **Money.** ``--max-usd`` bounds the pool's worst case: each worker still up counts at its hard limit
   (``--max-minutes`` at its hourly price), each closed one at its receipt. A launch that would pass ``--max-usd`` is
   refused. Lambda needs ``--allow-launch`` and ``--wait-capacity``.
@@ -61,7 +61,7 @@ Guarantees
   ``interplab/common/progress.py`` (``kill -USR1 <pid>`` dumps the pool's stacks). A worker whose batch finishes no unit
   for 10 minutes gets its stacks dumped (``workers/<id>/stall_*.txt``); its units go back to the queue and it is closed.
 - **Stop and cancel.** ``STOP`` in the work dir: nothing new is claimed or launched; running batches finish.
-  ``CANCEL`` (``Pool.cancel``, the ``cancel`` command, a interplab/exp health or spend cancel) also cuts the running
+  ``CANCEL`` (``Pool.cancel``, the ``cancel`` command, an interplab/exp health or spend cancel) also cuts the running
   orders: each worker in a batch sends the host the cut file (``nm_orders.CUT_NAME``), fetches what finishes within
   ``cancel_grace_s`` (default 120 s, until the order's index arrives), puts the rest back as pending at no cost, and
   closes its host (termination verified as usual). A host that has not ended the order by then is terminated at once,
@@ -75,9 +75,9 @@ Guarantees
   process in place; then the queue goes on), ``Pool.cancel`` (release: close at once) or the minutes run out (STOP: close as for any
   stop). The hold never passes ``--max-minutes``. Receipts and the summary carry ``held_minutes`` and ``hold_usd``.
 
-Backends: each worker's backend is made by ``gpu_transport.make_backend`` (``step_backend_factory``). Every GPU study
-that ``interplab.exp run`` sends with ``--backend pool-local`` or ``lambda`` goes through this pool, with one GPU or
-several; ``--backend local`` runs in process, without it.
+Single session by default: each worker's backend is made by ``gpu_transport.make_backend`` (``step_backend_factory``),
+and a step driver offers ``--max-gpus`` (default 1) with ``gpu_transport.add_max_gpus_arg``. At 1 with no unit list the
+driver keeps its one session and does not use the pool.
 
 Files in the work dir: ``units.jsonl``, ``queue.json``, ``queue_events.jsonl``, ``max_gpus.json``, ``STOP``, ``CANCEL``,
 ``pool_status.json``, ``progress.json``, ``pool.log``, ``pool_receipt.json``, ``results/``, ``receipts/``,
@@ -88,7 +88,9 @@ import collections
 import errno
 import faulthandler
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -97,13 +99,14 @@ import sys
 import threading
 import time
 
-from interplab.common import paid
+from interplab.common import env as cenv
+from interplab.common import paid, project
 from interplab.common.cliargs import amount
 from interplab.common import io as cio
 from interplab.core import job_util
 from interplab.infra import gpu_transport as GT
+from interplab.infra import launch_counter as LC
 from interplab.host import nm_orders
-from interplab.infra import gpu_session
 
 MAX_TRIES = 2            # host-side failures of one unit before it is failed
 MAX_LOSSES = 3           # workers one unit may lose before it is failed
@@ -111,9 +114,25 @@ UNIT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 PART_RE = re.compile(r"^[A-Za-z0-9-]+$")
 RECEIPT_KEYS = ("type", "region", "hourly_usd", "launch_requested_unix", "terminated_observed_unix",
                 "termination_verified", "final_phase", "cost_upper_bound_usd")
+# Setup limit (opt-in, ``Pool(setup_minutes=...)``; spec ``hardware.setup_minutes``). The host job writes its phase to ``status.json``:
+# ``setup`` (packages and weight download), ``nm_loading`` (vLLM start), then ``nm_serving``. The limit counts from the pool's first
+# sighting of a setup phase; the old send-time stall limit stays as the upper bound, so no host is stopped later than before. A host
+# that does not serve in time is one strike and ends the run (no replacement host); no unit is blamed for it. A phase that is
+# unreadable or not listed here leaves the old stall rule (and its unit blame) in force. Evidence (job.log tail, status, cache size)
+# is captured at fixed points (setup seen + 60 s and + 180 s, at serving, at a stall or setup timeout), each under a wall-clock bound,
+# never on a hard-limit, cost or watchdog stop, and never blocking the shutdown.
+CAPTURE_POINTS = (("setup60", 60.0), ("setup180", 180.0))
+SETUP_PHASES = ("boot", "setup", "nm_loading")
+SERVED_PHASES = ("nm_serving", "nm_stopped", "all_done")
+PHASE_POLL_S = 15.0
+PHASE_READ_S = 5.0       # one status.json read may hold the pool loop this long; a hung read counts as an unreadable phase
+EVIDENCE_S = 20.0        # the most a pool-ordered shutdown waits for the host's evidence; never past the host's own deadline
+EVIDENCE_TAIL_BYTES = 20000
+BOOT_T = re.compile(r"^BOOT_T (\w+) ([0-9.]+)(?: (\d+))?", re.M)
 CORE_HOST_FILES = ("nm_job.py", "nm_orders.py", "runner.py")   # read once per host process: a change needs a restart
 OPEN_STATES = ("launching", "live", "closing")
 SCHEMA = "gpu_pool.v1"
+LAUNCH_LIMIT_FILE = LC.FILE
 
 
 def part_for(unit_id):
@@ -127,26 +146,16 @@ def _usd(x):
     return None if x is None else round(float(x), 4)
 
 
-def resume_code_problems(adapter, files, env=None):
-    """The launch checks (``gpu_session.prelaunch_check``) for code a resume sends to a live host: no file may hold a key
-    pattern or the value of a key variable, and a host Python file may not import ``interplab`` or name a key variable.
-    ``files`` are (name, bytes) pairs: the exact bytes that will be sent, so a file changed on disk after it was read
-    cannot slip past. The names and shapes come from the adapter's host config, as at launch (the kit's host config if
-    it has none)."""
+def resume_code_problems(adapter, files):
+    """The launch checks for code that a resume sends to a live host (the profile's ``code_problems``): no key and no key variable's value in any file,
+    and no import of this package or name of a key variable in a host Python file. ``files``: (name, the exact bytes to send). A broken check raises,
+    and then nothing is sent."""
     try:
         cfg = adapter.cfg()
-        names, shapes = cfg["host.key_vars"], cfg["host.key_patterns"]
-    except Exception:   # noqa: BLE001  an adapter without a host config: the kit's own lists
-        from interplab.common.hostcfg import HOST_CONFIG
-        from interplab.host import nm_config
-        cfg = nm_config.load(HOST_CONFIG, test=False)
-        names, shapes = cfg["host.key_vars"], cfg["host.key_patterns"]
-    out = []
-    for name, data in files:
-        out += gpu_session.bytes_key_problems(name, data, shapes, names, env)
-        if name.endswith(".py"):
-            out += gpu_session.host_source_problems(name, data, names)
-    return out
+        cfg["host.key_vars"], cfg["host.key_patterns"]
+    except Exception:   # noqa: BLE001  an adapter without a full host config: the project's own lists
+        cfg = None
+    return project.current().hook("code_problems")(cfg, files)
 
 
 # ------------------------------------------------------------------------------------------------------ the adapter
@@ -236,16 +245,16 @@ class UnitQueue:
         changes nothing else). Returns the number of units added."""
         with self.lock:
             os.makedirs(self.work, exist_ok=True)
-            self.units.clear()
-            self.order.clear()
-            self.st.clear()
-            self.minutes.clear()
+            # Build new maps and swap them in at the end: workers read ``units`` and ``minutes`` without the lock while
+            # ``Pool.add_units`` reloads a running queue, so a map in use is never emptied.
+            units, order, st, minutes = {}, [], {}, {}
+            into = (units, order, minutes)
             for row in cio.read_jsonl(self.units_path):
-                self._register(row)
+                self._register(row, *into)
             saved = cio.read_json(self.path, {}, missing_ok=True) or {}
             for uid, s in (saved.get("units") or {}).items():
-                if uid in self.units:
-                    self.st[uid] = s
+                if uid in units:
+                    st[uid] = s
             added = []
             if units_path:
                 seen = set()
@@ -256,26 +265,27 @@ class UnitQueue:
                     if uid in seen:
                         raise SystemExit(f"{units_path}: unit_id {uid!r} appears twice")
                     seen.add(uid)
-                    if uid in self.units:
+                    if uid in units:
                         continue
-                    self._register(row)
+                    self._register(row, *into)
                     added.append(row)
             if added:
                 with open(self.units_path, "a") as fh:
                     for row in added:
                         fh.write(json.dumps(row, sort_keys=True) + "\n")
-            for uid in self.units:
-                self.st.setdefault(uid, self._fresh())
+            for uid in units:
+                st.setdefault(uid, self._fresh())
+            self.units, self.order, self.st, self.minutes = units, order, st, minutes
             self._save()
             return len(added)
 
-    def _register(self, row):
+    def _register(self, row, units, order, minutes):
         uid = row["unit_id"]
-        if uid in self.units:
+        if uid in units:
             raise SystemExit(f"unit_id {uid!r} appears twice")
-        self.units[uid] = row
-        self.order.append(uid)
-        self.minutes[uid] = max(float(self.est(row)), 0.0)
+        minutes[uid] = max(float(self.est(row)), 0.0)
+        units[uid] = row
+        order.append(uid)
 
     @staticmethod
     def _fresh():
@@ -301,6 +311,11 @@ class UnitQueue:
     def remaining_minutes(self):
         with self.lock:
             return sum(self.minutes[u] for u in self.order if self.st[u]["state"] in ("pending", "claimed"))
+
+    def planned_minutes(self, *states):
+        """The planned minutes (the units' estimates) of the units in ``states``; no states: all units."""
+        with self.lock:
+            return sum(self.minutes[u] for u in self.order if not states or self.st[u]["state"] in states)
 
     def unfinished(self):
         with self.lock:
@@ -457,7 +472,7 @@ class UnitQueue:
 
 
 # ------------------------------------------------------------------------------------------------------ handshake
-class PoolHandshake(gpu_session.Handshake):
+class PoolHandshake(project.current().hook("handshake")):
     """``Handshake`` whose indexed results go to the unit's own folder (``dest`` maps a host result name to a path);
     names without an entry go to ``results/`` as before. Files fetched earlier, as each unit finished, are checked
     against the index by size and sha256 and fetched again only when they differ."""
@@ -475,7 +490,7 @@ class PoolHandshake(gpu_session.Handshake):
 
     def accepted_without_file(self, dst, r):
         """A result whose local copy hf-sync evicted after a verified upload (manifest: same size and sha256) passes the
-        index check without a second download ."""
+        index check without a second download."""
         if not self.raw_root:
             return False
         from interplab.exp import hf_sync
@@ -505,7 +520,7 @@ def drop_early(early_dir, host_name):
 
 def _tombstone(path):
     """Replace ``path`` by an empty file of the same name. The old file is unlinked, never truncated: it may be hard-linked
-    to a result in ``results/`` (``Handshake._fetch_verified`` links), which must keep its bytes."""
+    to a result in ``results/`` (``Handshake._fetch_verified_body`` links), which must keep its bytes."""
     os.remove(path)
     open(path, "wb").close()
 
@@ -558,12 +573,26 @@ def is_disk_error(e):
     return (isinstance(e, OSError) and e.errno in DISK_ERRNOS) or type(e).__name__ == "DiskLow"
 
 
+LaunchLimit = LC.LaunchLimit    # ``Pool(max_launches=N)``: the run has made its N instance allocations (or its counter cannot be read); a launch would be one more
+
+
 class Giveup(RuntimeError):
     """A launch attempt that should end quietly (nothing left to do, or stopping)."""
 
 
+def jget_bounded(transport, name, timeout):
+    """``transport.jget(name)`` with a request timeout when the transport takes one (the Jupyter transport does), so a hung read
+    ends by itself and leaves no thread behind; transports without the parameter are read as before."""
+    try:
+        takes = "timeout" in inspect.signature(transport.jget).parameters
+    except (TypeError, ValueError):
+        takes = False
+    return transport.jget(name, timeout=max(float(timeout), 1.0)) if takes else transport.jget(name)
+
+
 class Worker:
     """One GPU: a thread that boots (``HostSession.open``), then claims, runs and fetches batches until it leaves."""
+    handshake_type = PoolHandshake
 
     def __init__(self, pool, wid, resumed=False):
         self.pool, self.wid, self.resumed = pool, wid, resumed
@@ -579,6 +608,7 @@ class Worker:
         self.pool_fetched = {}         # host result name -> (dest, bytes, sha256) this worker downloaded itself
         self.last_done_at = None
         self.batch = None            # the current batch record (batch.json)
+        self.ahead = []              # batches sent behind it (``Pool(rows_ahead=...)``, interplab/infra/pool_stream.py); else empty
         self.reason = None
         self.cost = None             # close receipt info
         self.error = None
@@ -586,9 +616,21 @@ class Worker:
         self.stalled = False
         self.cut_overdue = False     # cancelled, and the host had not ended the order within the grace period
         self.resumed_at = None
+        self.launch_path = None      # "launched", or "took offer X" (GPU board hand-over)
         self.held_s = 0.0            # seconds spent idle under a hold on fail
         self.resume_seen = 0         # the last ``Pool.resume`` this worker answered
         self.keep_batch = False      # a local disk error mid-batch: keep the claim and the host for a re-attach
+        self.soft_granted_min = 0.0  # soft deadline: minutes of the extension allowance granted to this worker so far
+        self.first_claim_at = None   # when this worker claimed its first batch (the pace is measured from here)
+        self.done_at = []            # when each of its units finished (progress evidence for an extension)
+        self.ext_note = None         # the last extension refusal logged, so one reason is logged once
+        self.lost_info = None        # the info of a host lost before it was reachable (its session receipt is still on disk)
+        self.setup_seen_at = None    # setup limit: when the pool first saw a setup phase
+        self.served_at = None        # when it first saw a serving phase
+        self.phase, self.phase_at = None, float("-inf")
+        self.setup_timeout = False
+        self.captured, self.capture_thread, self.phase_thread = set(), None, None
+        self.terminate_ordered_at = None     # the pool's own time of its shutdown order (the session receipt can be rewritten later)
 
     # -- records
     def path(self, name):
@@ -599,8 +641,8 @@ class Worker:
                     launched_at=self.launched_at, opened_at=self.opened_at, units_done=self.units_done,
                     batches=self.batches, batch=None if not self.batch else self.batch["batch_id"],
                     batch_units=None if not self.batch else len(self.batch["units"]), reason=self.reason,
-                    error=self.error, cost=self.cost, closed_ok=self.closed_ok, held_minutes=round(self.held_s / 60.0, 3),
-                    updated=self.pool.now())
+                    error=self.error, cost=self.cost, closed_ok=self.closed_ok, launch_path=self.launch_path, held_minutes=round(self.held_s / 60.0, 3),
+                    terminate_ordered_at=self.terminate_ordered_at, updated=self.pool.now())
 
     def save(self):
         nm_orders.atomic_json(self.path("worker.json"), self.record())
@@ -611,6 +653,27 @@ class Worker:
     def time_left_s(self):
         return self.host.time_left() if self.host is not None else self.pool.max_minutes * 60.0
 
+    # -- soft deadline (opt-in: ``Pool(soft_minutes=...)``). The hard deadline, the watchdog and the caps never move.
+    def soft_left_s(self):
+        """Seconds to the soft deadline (launch + soft_minutes + the extension granted); infinite when no soft deadline is set."""
+        p = self.pool
+        if p.soft_minutes is None or self.launched_at is None:
+            return float("inf")
+        return float(self.launched_at) + (p.soft_minutes + self.soft_granted_min) * 60.0 - p.now()
+
+    def hard_bound_s(self):
+        """Seconds until hard minus the tail S: the latest a unit may end. The pool's own bound (``time_left_s``, which
+        already leaves the host's deadline margin) and, when ``tail_minutes`` is set, launch + max_minutes - tail."""
+        left = self.time_left_s()
+        p = self.pool
+        if p.tail_minutes is not None and self.launched_at is not None:
+            left = min(left, float(self.launched_at) + (p.max_minutes - p.tail_minutes) * 60.0 - p.now())
+        return left
+
+    def work_left_s(self):
+        """Seconds a new claim may count on: the sooner of the soft deadline and the hard bound."""
+        return min(self.time_left_s(), self.soft_left_s(), self.hard_bound_s())
+
     def say(self, msg):
         self.pool.log(f"[{self.wid}] {msg}")
 
@@ -618,7 +681,16 @@ class Worker:
         p = self.pool
         if p._crash.is_set():
             raise Crashed()
-        return GT.net_retry(fn, *args, tries=p.net_tries, wait_s=p.net_wait_s, sleep=p.sleep, log=self.say,
+        if p.net_tries >= p.gateway_tries:    # the ordinary retries already outlast a gateway hiccup
+            return GT.net_retry(fn, *args, tries=p.net_tries, wait_s=p.net_wait_s, sleep=p.sleep, log=self.say,
+                                retry_if=lambda e: not is_disk_error(e))
+
+        def call(*a):
+            # A gateway error (502/503/504, connection reset) is a proxy hiccup, not a lost host: ride it out even
+            # when a launcher sets net_tries=1 to keep a launch single.
+            return GT.net_retry(fn, *a, tries=p.gateway_tries, wait_s=p.gateway_wait_s, backoff=p.gateway_backoff,
+                                sleep=p.sleep, log=self.say, retry_if=GT.gateway_error)
+        return GT.net_retry(call, *args, tries=p.net_tries, wait_s=p.net_wait_s, sleep=p.sleep, log=self.say,
                             retry_if=lambda e: not is_disk_error(e))   # a full disk is not fixed by waiting
 
     # -- thread
@@ -674,11 +746,31 @@ class Worker:
     # -- open
     def _open(self):
         p = self.pool
-        self.host = GT.HostSession(self.path("session.json"), self.path("hs"), p.backend_factory(self.wid), p.cfg,
-                                   p.max_minutes, label=self.wid, log=p.log, now=p.now,
+        backend = None
+        was_open = (cio.read_json(self.path("session.json"), {}, missing_ok=True) or {}).get("status") in ("open", "launching")
+        if p.shared_take is not None and not was_open:     # opt-in: an offered warm host first, else launch as today
+            try:
+                backend = p.shared_take(self.wid)
+            except Exception as e:   # noqa: BLE001  the board never stops a launch
+                self.say(f"shared take failed ({type(e).__name__}: {str(e)[:120]}); launching")
+        self.launch_path = getattr(backend, "launch_path", None) or ("launched" if p.shared_take is not None else None)
+        if p.shared_take is not None:
+            self.say(f"launch path: {self.launch_path}")
+            p.event("launch_path", worker=self.wid, path=self.launch_path)
+        backend = backend or p.backend_factory(self.wid)
+        if p.max_launches is None and cenv.on("SINGLE_LAUNCH_POST") and getattr(backend, "name", None) in GT.LAMBDA_BACKENDS:
+            # every guarded launcher sets INTERPLAB_SINGLE_LAUNCH_POST=1; one without ``max_launches`` could allocate again after a loss: refuse before any host session or POST
+            p.fatal = ("no max_launches on a guarded launcher (INTERPLAB_SINGLE_LAUNCH_POST=1) with a Lambda backend: refused before any launch; the launcher "
+                       "must add max_launches=1, see max_launches in docs/GPU.md")
+            self.cost, self.closed_ok = dict(cost_usd=0.0, note="refused before any launch request"), True
+            self.reason = "refused: no launch limit"
+            raise LaunchLimit(p.fatal)
+        self.host = GT.HostSession(self.path("session.json"), self.path("hs"), backend, p.cfg,
+                                   p.max_minutes, closed="fresh", label=self.wid, log=p.log, now=p.now,
                                    sleep=p.sleep, poll_s=p.open_poll_s, extra=dict(max_minutes=p.max_minutes,
                                                                                     worker=self.wid),
-                                   instance_count=p.instance_count, instance_limit=p.instance_limit)
+                                   instance_count=p.instance_count, instance_limit=p.instance_limit,
+                                   before_launch=None if p.max_launches is None else (lambda: p.launch_gate(self.wid)))
         was = self.host.state()
         self.resumed = bool(was.get("info") and was.get("status") in ("open", "launching"))
         self.resumed_at = p.now() if self.resumed else None
@@ -705,7 +797,7 @@ class Worker:
             except RuntimeError:
                 self._cleanup_failed_launch()
                 raise
-        self.hs = PoolHandshake(self.session.transport, hs0.dir, p.cfg["job.upload_chunk_mb"])
+        self.hs = self.handshake_type(self.session.transport, hs0.dir, p.cfg["job.upload_chunk_mb"])
         self.hs.raw_root, self.hs.log = p.work, self.say
         self.hs.make_ballast()
         self.host.hs = self.hs
@@ -723,8 +815,8 @@ class Worker:
         p.event("worker_live", worker=self.wid, type=self.type, resumed=self.resumed)
         self.say(f"live ({self.type or 'emulated'}, {self.rate:.2f} USD/h)")
 
-    def _session_receipt(self):
-        info = (self.host.state().get("info") if self.host else None) or {}
+    def _session_receipt(self, info=None):
+        info = info or (self.host.state().get("info") if self.host else None) or {}
         if info.get("backend") != "lambda" or not info.get("dir"):
             return {}
         return cio.read_json(os.path.join(info["dir"], "receipt.json"), {}, missing_ok=True) or {}
@@ -738,12 +830,74 @@ class Worker:
         elif getattr(self.host.backend, "hourly_usd", None):
             self.rate = float(self.host.backend.hourly_usd)
 
+    def _lost_entry_cost(self, entry):
+        """``(cost_usd or None, reason or None, info, instance_id or None)`` for one lost entry: its session receipt's ``cost_upper_bound_usd`` when the receipt shows an
+        instance with a verified termination; 0.0 only when no instance id was ever recorded; None (unknown) when the entry has no ``info`` key, the receipt
+        cannot be read or is not a document, the termination is not verified or the bound is not usable."""
+        if not entry.get("info"):         # missing, None or {}: the instance cannot be told
+            return None, "a lost entry without its info (the instance cannot be told)", None, None
+        info = entry.get("info") or {}
+        try:
+            path = os.path.join(info["dir"], "receipt.json") if info.get("backend") == "lambda" and info.get("dir") else None
+            r = cio.read_json(path, None, missing_ok=True) if path else None
+            if path and os.path.exists(path) and not isinstance(r, dict):
+                raise ValueError("the session receipt is not a document")
+            r = r if isinstance(r, dict) else {}
+        except Exception as e:   # noqa: BLE001  an unreadable receipt is an unknown cost, never zero
+            return None, f"the session receipt cannot be read ({type(e).__name__})", info, None
+        if not r.get("instance_id"):
+            return 0.0, None, info, None
+        bound = r.get("cost_upper_bound_usd")
+        if r.get("termination_verified") and type(bound) in (int, float) and math.isfinite(bound) and bound >= 0:
+            return float(bound), None, info, r["instance_id"]
+        why = "termination not verified" if not r.get("termination_verified") else "no usable cost_upper_bound_usd"
+        return None, f"instance {r['instance_id']}: {why}", info, r["instance_id"]
+
+    def _cost_from_lost_entry(self, st):
+        """A host lost before it was reachable: ``HostSession.open`` closed it and cleared ``info``, but the lost entry keeps that info. The worker's cost is
+        the sum over ALL its lost entries (see ``_lost_entry_cost``); unknown (counted at the hard limit) if any one is unknown. The last entry's info is kept
+        on the worker so its ``receipts/<worker>.json`` keeps the instance id, the verified termination, the type and the price."""
+        total, unknown, ids = 0.0, [], []
+        for k, entry in enumerate(st["lost"]):
+            cost, why, info, iid = self._lost_entry_cost(entry)
+            if cost is None:
+                unknown.append(f"entry {k}: {why}")
+            else:
+                total += cost
+            if info and info.get("dir"):
+                self.lost_info = info
+            if iid:
+                ids.append(iid)
+        if unknown:
+            # With several lost hosts and one unknown, the worker is counted at ONE hard limit, which can undercount the rest. It cannot arise under
+            # max_launches=1 (one allocation); a launcher with a larger limit must cost it by hand.
+            self.cost = dict(cost_unknown=True, cost_unknown_reason="lost before reachable; " + "; ".join(unknown), instance_ids=ids)
+            self.closed_ok = False
+        elif ids:
+            self.cost = dict(cost_usd=total, note="lost before reachable; cost from the session receipt (cost_upper_bound_usd)", instance_ids=ids,
+                             instance_id=ids[-1])
+            self.closed_ok = True
+        else:
+            self.cost = dict(cost_usd=0.0, note="no instance was launched (no instance id was ever recorded)")
+            self.closed_ok = True
+        self.say(f"lost before reachable: {len(st['lost'])} lost host(s), instances {ids}, cost {self.cost.get('cost_usd', 'unknown')}")
+
     def _cleanup_failed_launch(self):
         """A launch that raised: if its receipt shows an instance, close it (termination verified); else it cost
         nothing. The slot is not reused."""
         p = self.pool
+        if getattr(self.host.backend, "no_launch", None):   # a driver that only re-attaches refused: the host is left for a person, nothing is closed or marked
+            self.say("re-attach refused; the host is left for a person (not closed, session.json untouched)")
+            self.cost = dict(cost_unknown=True, cost_unknown_reason="re-attach refused; host left for a person")
+            self.closed_ok = False
+            return
         st = self.host.state()
         info = st.get("info")
+        if not info and st.get("status") == "lost" and st.get("lost"):
+            self._cost_from_lost_entry(st)          # the host was reached too late: it is already closed and recorded, with its receipt
+            st.update(receipt=self.cost, closed_at=p.now())     # the status stays `lost`
+            self.host.put(st)
+            return
         r = self._session_receipt()
         if info and r.get("instance_id") and not r.get("termination_verified"):
             self.say("the launch failed after an instance was requested; closing it")
@@ -764,7 +918,7 @@ class Worker:
         if self.resumed:
             self._resume_batch()
         while True:
-            if self.batch is None:
+            if self.batch is None and not self._next_ahead():
                 why, batch = p.claim_batch(self)
                 if batch is None:
                     self.reason = why
@@ -779,6 +933,10 @@ class Worker:
                 self.reason = outcome
                 return
 
+    def _next_ahead(self):
+        """Make the first batch sent ahead the current one (``pool_stream.StreamWorker``). Here there is none."""
+        return False
+
     def _drop_batch_file(self):
         try:
             os.remove(self.path("batch.json"))
@@ -786,16 +944,20 @@ class Worker:
             pass
 
     def _start_batch(self, ids):
+        self.batch = self._new_batch(ids, "batch.json")
+
+    def _new_batch(self, ids, record):
+        """The record of a claimed batch, written to ``record`` before anything is sent."""
         p = self.pool
         n = self.batches + 1
         b = dict(batch_id=f"{self.wid}-b{n:04d}", units=ids, run_id=self.host.state().get("run_id"),
                  claimed_at=p.now(), sent_at=None)
         self.batches = n
-        nm_orders.atomic_json(self.path("batch.json"), b)
+        nm_orders.atomic_json(self.path(record), b if record == "batch.json" else self.ahead + [b])
         with open(self.path("batches.jsonl"), "a") as fh:
             fh.write(json.dumps(dict(batch_id=b["batch_id"], units=ids, t=round(p.now(), 3))) + "\n")
-        self.batch = b
         self.say(f"claimed {b['batch_id']}: {len(ids)} units, {sum(p.queue.minutes[u] for u in ids):.1f} min")
+        return b
 
     def _resume_batch(self):
         """After a restart: go on with the recorded batch if its session is the one we re-attached to; else its units
@@ -813,7 +975,7 @@ class Worker:
             left = [u for u in b["units"] if p.queue.state_of(u) == "claimed"]
             self.batch = b
             self.say(f"re-attached; going on with {b['batch_id']} ({len(left)} units unfinished)")
-            stray = [u for u in mine if u not in b["units"]]
+            stray = [u for u in mine if not any(u in x["units"] for x in [b, *self.ahead])]
             if stray:
                 p.queue.release(stray, "free", "not in the recorded batch")
         else:
@@ -823,16 +985,20 @@ class Worker:
             self._drop_batch_file()
 
     # -- one batch
-    def _run_batch(self):
-        """Send the batch's order and fetch each unit's files as they appear, until every unit is resolved (done or
-        back in the queue). Returns ``ok`` or why the worker must leave."""
+    def _order(self, units):
+        return order_of(self.pool.adapter, units)
+
+    def _save_sent(self, b):
+        nm_orders.atomic_json(self.path("batch.json"), b)
+
+    def _send_order(self, b):
+        """Send batch ``b``'s order (nothing twice). Returns (its orders file's number, kind, order id, {unit: [(host name, dest)]})."""
         p, q = self.pool, self.pool.queue
-        b = self.batch
         units = {u: q.units[u] for u in b["units"]}
         hook = getattr(p.adapter, "before_order", None)
         if hook is not None and not b.get("sent_at"):
             hook(self.hs, list(units.values()))
-        kind, args = order_of(p.adapter, list(units.values()))
+        kind, args = self._order(list(units.values()))
         st = self.host.state()
         nums = GT.fix_stage(self.hs, st["stages"], b["batch_id"], [(kind, args)], p.cfg.hash)
         self.host.put(st)                                  # fixed locally and recorded before it is sent
@@ -840,7 +1006,7 @@ class Worker:
             self.net(self.hs.send_orders, n)
         if not b.get("sent_at"):
             b["sent_at"] = p.now()
-            nm_orders.atomic_json(self.path("batch.json"), b)
+            self._save_sent(b)
         oid = nm_orders.order_id(nums[0], 1)
         need = {}
         for uid, row in units.items():
@@ -853,15 +1019,23 @@ class Worker:
                 self.hs.dest[host_name] = dest
                 pairs.append((host_name, dest))
             need[uid] = pairs
+        return nums[0], kind, oid, need
+
+    def _run_batch(self):
+        """Send the batch's order and fetch each unit's files as they appear, until every unit is resolved (done or
+        back in the queue). Returns ``ok`` or why the worker must leave."""
+        p, q = self.pool, self.pool.queue
+        b = self.batch
+        num, kind, oid, need = self._send_order(b)
         ed = GT.early_dir(self.session)
         unresolved = [u for u in b["units"] if q.state_of(u) == "claimed"]
         stall_s = p.stall_seconds([q.minutes[u] for u in unresolved])
-        index_doc = self.hs.indexed.get(str(nums[0]))
+        index_doc = self.hs.indexed.get(str(num))
         while unresolved:
             self._sweep_early(ed)
             new = self.net(self.hs.poll, ed)
             for n, doc in new:
-                if n == nums[0]:
+                if n == num:
                     index_doc = doc
             names = set(self.net(self.hs.t.jlist))
             for uid in list(unresolved):
@@ -871,13 +1045,18 @@ class Worker:
             if not unresolved:
                 break
             if p.cancelling():
-                return self._cut(unresolved, need, nums[0], ed)
+                return self._cut(unresolved, need, num, ed)
             if index_doc is not None:
                 return self._resolve_index(index_doc, unresolved, need)
             if not self.session.alive():
                 return self._lost(unresolved, need, kind, oid)
             last = max(b.get("sent_at") or 0, self.last_done_at or 0, self.resumed_at or 0)
-            if p.now() - last > stall_s:
+            in_setup = p.setup_minutes is not None and self._in_setup()
+            if in_setup and p.now() - self.setup_seen_at > p.setup_minutes * 60.0:
+                return self._setup_timeout(unresolved, f"no serving phase {p.setup_minutes:g} min after the first setup sighting")
+            if p.now() - last > stall_s:      # the old send-time bound: nothing here ever stops a host later than before
+                if in_setup:
+                    return self._setup_timeout(unresolved, f"no serving phase {stall_s / 60:.1f} min after the order")
                 return self._stalled(unresolved, stall_s)
             self.save()
             p.sleep(p.tick_s)
@@ -929,6 +1108,7 @@ class Worker:
         if p.queue.done(uid, files, worker=self.wid):
             self.units_done += 1
             self.last_done_at = p.now()
+            self.done_at.append(self.last_done_at)
             p.unit_done(uid)
         self.save()
 
@@ -959,14 +1139,13 @@ class Worker:
                 sha = nm_orders.sha256_bytes(data)
                 if name in on_host and nm_orders.sha256_bytes(self.net(self.hs.t.jget, name, True)) == sha:
                     continue                      # the host already has exactly this file
-                todo.append((name, src, data, sha))
+                todo.append((name, data, sha))
             if not found:
                 return dict(ok=False, error=f"no job code files found under {code_dir}")
-            bad = resume_code_problems(p.adapter, [(name, data) for name, _, data, _ in todo])
+            bad = resume_code_problems(p.adapter, [(name, data) for name, data, _ in todo])
             if bad:                               # nothing is sent: the hold stays, fix and resume again
-                return dict(ok=False, error="refused: nothing was uploaded. " + "; ".join(bad)[:600] + ". "
-                            + gpu_session.KEY_REFUSAL, problems=bad)
-            for name, src, data, sha in todo:
+                return dict(ok=False, error="refused, nothing was uploaded: " + "; ".join(bad)[:600], problems=bad)
+            for name, data, sha in todo:
                 self.net(self.session.transport.jput, name, data)
                 done[name] = sha
                 sent.append(name)
@@ -1050,8 +1229,9 @@ class Worker:
         self.say("the host did not run the order (stopping); leaving")
         return "host stopped"
 
-    def _lost(self, unresolved, need, kind, oid):
-        """The host is gone. Take what the side fetcher or the end-of-run retrieval already copied, requeue the rest."""
+    def _lost(self, unresolved, need, kind, oid, count="loss"):
+        """The host is gone. Take what the side fetcher or the end-of-run retrieval already copied, requeue the rest
+        (``count``: how a lost unit is counted, see ``UnitQueue.release``)."""
         p, q = self.pool, self.pool.queue
         dirs = list(self.session.local_dirs() or []) if hasattr(self.session, "local_dirs") else []
         saved = []
@@ -1076,11 +1256,134 @@ class Worker:
                     p.unit_done(uid)
                 saved.append(uid)
         rest = [u for u in unresolved if u not in saved]
-        failed = q.release(rest, "loss", "the worker's host ended")
+        failed = q.release(rest, count, "the worker's host ended")
         self.say(f"the host ended: {len(saved)} units salvaged from local copies, {len(rest)} back to the queue "
                  f"(failed: {failed})")
         p.event("worker_lost", worker=self.wid, salvaged=len(saved), requeued=len(rest))
         return "lost"
+
+    def _read_phase(self):
+        """The host's phase from ``status.json``, or None when it cannot be read in ``phase_read_s`` (the old stall rule then
+        applies). The read runs in a thread, so a hung transport never holds the pool loop; one read at a time."""
+        if self.phase_thread is not None and self.phase_thread.is_alive():
+            return None
+        out = {}
+
+        def work():
+            try:
+                out["phase"] = json.loads(jget_bounded(self.hs.t, "status.json", self.pool.phase_read_s).decode()).get("phase")
+            except Exception:   # noqa: BLE001  a missing or half-written file is not evidence
+                pass
+        self.phase_thread = th = threading.Thread(target=work, daemon=True, name=f"phase-{self.wid}")
+        th.start()
+        th.join(self.pool.phase_read_s)
+        return out.get("phase")
+
+    def _in_setup(self):
+        """True while the host reports a setup phase and no unit has finished. Notes the first sighting of setup and of serving,
+        and takes the evidence captures that fall due. Any error here means "phase unreadable": the old stall rule and its unit
+        blame apply, and the worker goes on (a diagnosis feature never ends a worker or costs a unit a strike)."""
+        try:
+            return self._in_setup_checked()
+        except Exception as e:   # noqa: BLE001
+            self.phase = None
+            self.say(f"setup phase check failed ({repr(e)[:200]}); the old stall rule applies")
+            return False
+
+    def _in_setup_checked(self):
+        p = self.pool
+        if self.served_at is not None or self.last_done_at:
+            return False
+        now = p.now()
+        if now - self.phase_at >= p.phase_poll_s:
+            self.phase_at = now                      # set first: a read that raises is still retried once per phase_poll_s
+            self.phase = self._read_phase()
+        if self.phase in SERVED_PHASES:
+            self.served_at = now
+            self._capture("serving")
+            return False
+        if self.phase in SETUP_PHASES:
+            if self.setup_seen_at is None:
+                self.setup_seen_at = now
+            for label, after in CAPTURE_POINTS:
+                if now - self.setup_seen_at >= after:
+                    self._capture(label)
+            return True
+        return False
+
+    def _setup_timeout(self, unresolved, why):
+        """The host did not serve in time: one strike, no unit blamed. The host is ended after a bounded save of its evidence and
+        the run ends (a replacement host is never launched by itself)."""
+        p, q = self.pool, self.pool.queue
+        self.stalled = self.setup_timeout = True
+        q.release(unresolved, "free", "host never served: setup limit")
+        p.setup_strikes += 1
+        p.fatal = (f"setup limit: {self.wid} did not reach serving ({why}; phase {self.phase}); strike {p.setup_strikes}; "
+                   "run ended, no replacement host")
+        self.say(f"SETUP LIMIT: {why} (phase {self.phase}); {len(unresolved)} units back to the queue unblamed; ending the run")
+        p.event("worker_setup_timeout", worker=self.wid, units=unresolved, phase=self.phase, why=why,
+                limit_minutes=p.setup_minutes, strikes=p.setup_strikes)
+        return "setup timeout"
+
+    def _capture(self, label, wait=False):
+        """Host evidence into ``evidence_<label>_<time>/``: status.json, job.log tail, and the BOOT_T marks and cache size in
+        summary.json. Taken in a thread so a hung read cannot hold the pool: a periodic capture is not waited for at all (one in
+        flight at a time, each label once); with ``wait`` (a stall or setup timeout, just before the shutdown) the thread is joined for
+        at most ``Pool.evidence_s`` (20 s) and never longer than the host's time left. Nothing is taken when no time is left, so a
+        hard-limit stop is never delayed; the shutdown itself never waits for a read."""
+        p = self.pool
+        if label in self.captured or self.hs is None or getattr(self.hs, "t", None) is None:
+            return None
+        try:
+            budget = min(p.evidence_s, float(self.time_left_s()))
+        except Exception:   # noqa: BLE001
+            budget = p.evidence_s
+        busy = self.capture_thread is not None and self.capture_thread.is_alive()
+        if budget <= 0 or busy and not wait:
+            return None
+        self.captured.add(label)
+        folder = self.path(f"evidence_{label}_{int(p.now())}")
+        t0, got, flag = time.time(), {}, {"cut": False}
+
+        def work():
+            for name in ("status.json", "job.log"):
+                try:
+                    got[name] = jget_bounded(self.hs.t, name, budget)
+                except Exception as e:   # noqa: BLE001
+                    got[name + ".error"] = repr(e)[:200]
+            self._write_evidence(folder, label, got, budget, t0, flag)
+        th = threading.Thread(target=work, daemon=True, name=f"evidence-{self.wid}-{label}")
+        self.capture_thread = th
+        th.start()
+        if wait:
+            th.join(budget)
+            if th.is_alive():          # cut: record what the bound left us with; a late finish keeps the flag
+                flag["cut"] = True
+                self._write_evidence(folder, label, dict(got), budget, t0, flag)
+        return folder
+
+    def _write_evidence(self, folder, label, got, budget, t0, flag):
+        p = self.pool
+        try:
+            os.makedirs(folder, exist_ok=True)
+            text = got.get("job.log", b"")[-EVIDENCE_TAIL_BYTES:].decode("utf-8", "replace")
+            if "status.json" in got:
+                nm_orders.atomic_write(os.path.join(folder, "status.json"), got["status.json"])
+            if text:
+                nm_orders.atomic_write(os.path.join(folder, "job.log.tail"), text.encode())
+            marks = {m[0]: float(m[1]) for m in BOOT_T.findall(text) if m[0] != "hf_bytes"}
+            series = [(int(m[1].split(".")[0]), int(m[2])) for m in BOOT_T.findall(text) if m[0] == "hf_bytes" and m[2]]
+            took = time.time() - t0
+            cut = flag["cut"] or took >= budget          # a read that finishes after its bound is recorded as cut
+            doc = dict(worker=self.wid, label=label, reason=self.reason, phase_seen=self.phase, budget_s=round(budget, 3),
+                       seconds=round(took, 3), cut=cut,
+                       errors={k: v for k, v in got.items() if k.endswith(".error")}, marks=marks,
+                       hf_bytes_last=series[-1][1] if series else None, hf_bytes_tail=series[-12:])
+            nm_orders.atomic_json(os.path.join(folder, "summary.json"), doc)
+            self.say(f"host evidence '{label}' saved in {os.path.basename(folder)} ({doc['seconds']:.1f} s{', cut' if cut else ''})")
+            p.event("evidence_saved", worker=self.wid, folder=os.path.basename(folder), label=label, cut=cut, seconds=doc["seconds"])
+        except Exception as e:   # noqa: BLE001  evidence never delays or blocks the shutdown
+            self.say(f"evidence not saved ({repr(e)[:200]})")
 
     def _stalled(self, unresolved, stall_s):
         p, q = self.pool, self.pool.queue
@@ -1141,6 +1444,12 @@ class Worker:
     def _terminate_now(self):
         """A stalled host (or one that did not end a cut order) ignores the stop file, so end its instance now (a
         Lambda close would wait for the watchdog's deadline). The emulated hosts are killed by their backend's close."""
+        self.terminate_ordered_at = self.pool.now()
+        if self.stalled:      # a stall or a setup timeout; never on a hard-limit, cost or watchdog stop (cut_overdue)
+            try:
+                self._capture("stall", wait=True)
+            except Exception as e:   # noqa: BLE001  evidence must never stop the shutdown below
+                self.say(f"evidence capture failed ({repr(e)[:200]}); ending the host anyway")
         info = self.session.info or {}
         if info.get("backend") != "lambda":
             return
@@ -1187,12 +1496,20 @@ class Worker:
     def _write_receipt(self):
         p = self.pool
         r = self._session_receipt()
+        if not r and self.lost_info:
+            r = self._session_receipt(self.lost_info)      # a host lost before it was reachable: the host's own info is gone, the lost entry's is not
         out = {k: r[k] for k in RECEIPT_KEYS if k in r}
+        if self.lost_info and r.get("instance_id"):
+            out["instance_id"] = r["instance_id"]         # a host lost before it was reachable: its id is what the settlement ties the cost to
         c = self.cost or {}
         unknown = bool(c.get("cost_unknown")) or not self.closed_ok
+        if self.lost_info and len(c.get("instance_ids") or []) > 1 and not unknown and c.get("cost_usd") is not None:
+            out["cost_upper_bound_usd"] = _usd(c["cost_usd"])      # several lost hosts: the file's bound is the sum, so it matches cost_usd
         out.update(worker=self.wid, cost_usd=_usd(self.cost_usd()), cost_unknown=unknown, units_done=self.units_done,
                    reason=self.reason, held_minutes=round(self.held_s / 60.0, 3),
                    hold_usd=_usd(self.held_s / 3600.0 * self.rate))
+        if self.launch_path:
+            out["launch_path"] = self.launch_path
         if "cost_upper_bound_usd" not in out and not unknown and c.get("cost_usd") is not None:
             out["cost_upper_bound_usd"] = _usd(c["cost_usd"])
         if self.opened_at is None and not unknown and not out.get("cost_usd"):
@@ -1284,10 +1601,12 @@ class Pool:
                  batch_minutes=15.0, min_work_minutes=20.0, wait_capacity=0.0,
                  give_up_minutes=None, stall_minutes=10.0, tick_s=5.0, open_poll_s=10.0, status_every_s=30.0,
                  instance_count=None, instance_limit=GT.MAX_INSTANCES, count_ttl_s=20.0, instance_retry_s=30.0,
-                 net_tries=8, net_wait_s=30.0, index_wait_s=60.0, cancel_grace_s=120.0, close_timeout_s=3600,
-                 rate_window_s=600.0, reload_wait_s=180.0, deadline_unix=None, boot_minutes=0.0,
+                 net_tries=8, net_wait_s=30.0, gateway_tries=5, gateway_wait_s=8.0, gateway_backoff=2.0, index_wait_s=60.0, cancel_grace_s=120.0, close_timeout_s=3600,
+                 rate_window_s=600.0, reload_wait_s=180.0, deadline_unix=None, boot_minutes=0.0, shared_take=None,
                  fit_share=0.9, fatal_types=(), refused_limit=3, now=time.time, sleep=time.sleep,
-                 log=print, hold=False, hold_idle_minutes=10.0):
+                 log=print, hold=False, hold_idle_minutes=10.0, soft_minutes=None, extension_minutes=0.0,
+                 tail_minutes=None, progress_window_minutes=10.0, close_fraction=0.35, setup_minutes=None,
+                 evidence_seconds=EVIDENCE_S, phase_poll_s=PHASE_POLL_S, phase_read_s=PHASE_READ_S, max_launches=None, rows_ahead=0):
         self.work = os.path.abspath(work)
         os.makedirs(self.work, exist_ok=True)
         self.adapter, self.backend_factory = adapter, backend_factory
@@ -1295,6 +1614,8 @@ class Pool:
         # opt-in (None = as before): a worker added mid-run is costed only to the pool's hard deadline, plus its boot
         self.deadline_unix, self.boot_minutes = deadline_unix, float(boot_minutes)
         self.base_max_usd_arg = float(max_usd)
+        # opt-in (GPU board): ``shared_take(wid)`` returns a backend on an offered warm host, or None to launch as today
+        self.shared_take = shared_take
         self.max_usd, self.max_minutes, self.rate_usd_h = float(max_usd), float(max_minutes), float(hourly_usd)
         self.batch_minutes, self.min_work_minutes = float(batch_minutes), float(min_work_minutes)
         self.wait_capacity = float(wait_capacity)
@@ -1305,6 +1626,8 @@ class Pool:
             float(count_ttl_s)
         self.instance_retry_s, self.net_tries, self.net_wait_s = float(instance_retry_s), int(net_tries), \
             float(net_wait_s)
+        self.gateway_tries, self.gateway_wait_s, self.gateway_backoff = int(gateway_tries), float(gateway_wait_s), \
+            float(gateway_backoff)   # 5 tries, 8 + 16 + 32 + 64 s waits: about 2 minutes
         self.index_wait_s, self.close_timeout_s, self.rate_window_s = float(index_wait_s), close_timeout_s, \
             float(rate_window_s)
         self.cancel_grace_s = float(cancel_grace_s)
@@ -1326,7 +1649,6 @@ class Pool:
         self._status_at = 0.0
         self.progress = None
         self.max_gpus = self.initial_max_gpus
-        self.units = self.queue.units
         self._crash = threading.Event()
         # hold-open mode (interplab/exp waves and interactive orders): an empty queue does not end the pool or send
         # live workers home; they wait up to ``hold_idle_minutes`` for ``add_units`` until ``release_hold``
@@ -1334,6 +1656,42 @@ class Pool:
         if hold:
             self._hold.set()
         self.hold_idle_s = 60.0 * float(hold_idle_minutes)
+        # Soft deadline (opt-in): a worker claims no unit that cannot finish before launch + soft_minutes, and may
+        # move that deadline later, up to ``extension_minutes`` in all, while it shows progress and is close to done. It never
+        # touches max_minutes (the hard deadline), the watchdog, the dollar caps or the health stops. ``tail_minutes`` (S) keeps
+        # the last minutes of the hard deadline for the final fetch and teardown.
+        self.soft_minutes = None if soft_minutes is None else float(soft_minutes)
+        self.extension_minutes = float(extension_minutes)
+        self.tail_minutes = None if tail_minutes is None else float(tail_minutes)
+        self.progress_window_s = 60.0 * float(progress_window_minutes)
+        self.close_fraction = float(close_fraction)
+        self.extensions, self.extension_refusals = [], []
+        if self.soft_minutes is not None:
+            tail = self.tail_minutes or 0.0
+            if (self.soft_minutes <= 0 or self.extension_minutes < 0
+                    or self.soft_minutes + self.extension_minutes + tail > float(max_minutes) + 1e-9):
+                raise ValueError(f"soft deadline {self.soft_minutes:g} + extension {self.extension_minutes:g} + tail {tail:g} "
+                                 f"must fit the hard deadline max_minutes {float(max_minutes):g}")
+        self.setup_minutes = None if setup_minutes is None else float(setup_minutes)
+        if self.setup_minutes is not None and not 0 < self.setup_minutes < float(max_minutes):
+            raise ValueError(f"setup_minutes {self.setup_minutes:g} must be positive and below the hard deadline {float(max_minutes):g}")
+        self.setup_strikes = 0
+        # Opt-in launch limit (None = as before): at most ``max_launches`` instance allocations for the whole run, whatever
+        # a worker's end state (lost at boot, setup stall, error, normal close) and across a controller restart.
+        # ``launch_limit.json`` in the work dir holds the count; it is written before the launch request, so a crash
+        # in between counts a launch that may not have happened (never the other way round).
+        if max_launches is not None and (type(max_launches) is not int or max_launches < 1):
+            raise ValueError(f"max_launches {max_launches!r} must be a positive whole number or None")
+        self.max_launches = max_launches
+        # Opt-in (0 = as before): this many batches wait on the host behind the running one, and rows travel many to a file
+        # (interplab/infra/pool_stream.py). A lost host loses at most the rows of the batches it holds.
+        if type(rows_ahead) is not int or not 0 <= rows_ahead <= 4:
+            raise ValueError(f"rows_ahead {rows_ahead!r} must be a whole number from 0 to 4")
+        self.rows_ahead = rows_ahead
+        self.launch_limit_path = os.path.join(self.work, LAUNCH_LIMIT_FILE)
+        self._env_before = None
+        self.evidence_s = max(0.0, min(float(evidence_seconds), EVIDENCE_S))     # the 20 s bound cannot be raised
+        self.phase_poll_s, self.phase_read_s = float(phase_poll_s), float(phase_read_s)
         self.reload_wait_s = float(reload_wait_s)
         self.hold_log = []                       # hold on fail: one row per hold (since, until, reason, outcome)
         self._resume = dict(seq=0, dir=None, acks={})
@@ -1411,8 +1769,8 @@ class Pool:
     def resume(self, code_dir):
         """End a hold on fail by going on: every live worker uploads the code files from ``code_dir`` and reloads its
         host; when all did, the hold is lifted and the pending units run. Returns ``dict(ok, errors)``; on a failed
-        upload or reload the hold stays (fix and resume again, or cancel). When a worker's code checks refused the files,
-        ``problems`` holds its full list of findings."""
+        upload or reload the hold stays (fix and resume again, or cancel). When the code checks refused the files, ``problems``
+        holds each worker's full list; a line names a file and a variable, never a value."""
         if not self.held():
             return dict(ok=False, errors={"pool": "not held"})
         with self.lock:
@@ -1427,11 +1785,9 @@ class Pool:
             self.sleep(self.tick_s)
         errors = {w: a.get("error") for w, a in rs["acks"].items() if not a.get("ok")}
         errors.update({w: "no answer" for w in need - set(rs["acks"])})
-        # every problem a check found, in full (an error line is cut short); each names a file and a variable, never a value
         problems = {w: list(a["problems"]) for w, a in rs["acks"].items() if not a.get("ok") and a.get("problems")}
         if errors or not self.held():
-            out = dict(ok=False, errors=errors or {"pool": "the hold ended meanwhile"})
-            return dict(out, problems=problems) if problems else out
+            return dict(ok=False, errors=errors or {"pool": "the hold ended meanwhile"}, **(dict(problems=problems) if problems else {}))
         self._end_hold("resumed")
         self.log(f"hold lifted: resumed from {code_dir}")
         return dict(ok=True, errors={})
@@ -1578,23 +1934,145 @@ class Pool:
                 return "max_gpus lowered", None
             if self.queue.counts()["pending"] == 0:
                 return "queue empty", None
-            fit = max(w.time_left_s() / 60.0, 0.0) * self.fit_share
+            self.maybe_extend(w)
+            fit = max(w.work_left_s() / 60.0, 0.0) * self.fit_share
+            if w.batch is not None:      # a batch sent ahead: what the host already holds comes first
+                fit -= sum(self.queue.minutes[u] for u in self.queue.claimed_by(w.wid))
             n = w.batches + 1
             ids = self.queue.claim(w.wid, f"{w.wid}-b{n:04d}", self.batch_minutes, fit)
             if not ids:
+                if w.soft_left_s() < min(w.time_left_s(), w.hard_bound_s()):
+                    return "soft deadline: no unit fits before it", None
                 return "no unit fits its time left", None
+            if w.first_claim_at is None:
+                w.first_claim_at = self.now()
             return "", ids
+
+    def maybe_extend(self, w):
+        """Move the worker's soft deadline later, before it expires, when the run is progressing and close to done and the rest
+        fits before hard minus the tail. Only the soft deadline moves, only inside the ``extension_minutes`` reserved in advance;
+        every grant and every refusal is logged and goes into the pool receipt with its numbers. Caller holds ``self.lock``."""
+        if self.soft_minutes is None or self.extension_minutes <= 0:
+            return None
+        pending = self.queue.planned_minutes("pending")
+        if pending <= 0:
+            return None
+        left_s = w.soft_left_s()
+        est_min, ratio = self.estimate_rest(w, pending)
+        if left_s / 60.0 * self.fit_share >= est_min:
+            return None                                   # the soft deadline already covers the rest
+        why = None
+        allowance = self.extension_minutes - w.soft_granted_min
+        done = [t for t in w.done_at if self.now() - t <= self.progress_window_s]
+        total = self.queue.planned_minutes()
+        if left_s <= 0:
+            why = "the soft deadline had already passed (an extension is asked for before it expires)"
+        elif allowance <= 1e-9:
+            why = "the extension allowance is used up"
+        elif not done or ratio is None:
+            why = "no progress shown (no unit finished in the last progress window)"
+        elif pending > self.close_fraction * total + 1e-9:
+            why = f"not close to done (rest {pending:g} of {total:g} planned minutes, limit {self.close_fraction:g})"
+        else:
+            need = est_min / self.fit_share - left_s / 60.0
+            need = math.ceil(need * 10.0 - 1e-9) / 10.0
+            bound_min = w.hard_bound_s() / 60.0
+            if need > allowance + 1e-9:
+                why = f"the extension allowance is too small (needs {need:g} min, has {allowance:g})"
+            elif est_min / self.fit_share > bound_min + 1e-9:
+                why = (f"the rest ({est_min:g} min at the measured pace) would cross hard minus the tail "
+                       f"({bound_min:.1f} min left to it)")
+        numbers = dict(worker=w.wid, at=round(self.now(), 3), soft_left_min=round(left_s / 60.0, 3),
+                       rest_planned_min=round(pending, 3), rest_estimate_min=None if est_min is None else round(est_min, 3),
+                       pace_ratio=None if ratio is None else round(ratio, 3), units_done=w.units_done,
+                       units_done_in_window=len(done), hard_bound_min=round(w.hard_bound_s() / 60.0, 3),
+                       allowance_left_min=round(allowance, 3))
+        if why:
+            if w.ext_note != why:
+                w.ext_note = why
+                self.extension_refusals.append(dict(numbers, reason=why))
+                self.queue._event("extension_refused", **self.extension_refusals[-1])
+                self.log(f"[{w.wid}] soft deadline extension refused: {why}")
+            return None
+        w.soft_granted_min += need
+        grant = dict(numbers, granted_min=need, soft_after_min=round(self.soft_minutes + w.soft_granted_min, 3),
+                     reason="progressing and close to done; the rest fits before hard minus the tail")
+        self.extensions.append(grant)
+        self.queue._event("extension", **grant)
+        self.log(f"[{w.wid}] soft deadline moved {need:g} min later ({grant['soft_after_min']:g} min after launch): "
+                 f"{len(done)} units finished in the window, pace x{ratio:.2f}, rest {est_min:.1f} min")
+        return grant
+
+    def estimate_rest(self, w, pending):
+        """(estimated minutes for the pending units at the worker's measured pace, the pace ratio): the pace is elapsed minutes
+        since its first claim per planned minute done, never below 1 (a fast pace does not shorten the plan). None when no
+        unit has finished."""
+        done_min = self.queue.planned_minutes("done")
+        if w.first_claim_at is None or done_min <= 0:
+            return pending, None
+        ratio = max((self.now() - w.first_claim_at) / 60.0 / done_min, 1.0)
+        return pending * ratio, ratio
 
     def refused_by_launch(self, e, error):
         """True on the ``refused_limit``-th ``LaunchRefused`` with the same text. A refusal (the host holds older files
         than the run folder, a pin mismatch) repeats at once for each new worker, so without this the pool boots workers
-        in a loop, a few seconds apart (several workers in a row). Any other error, or a different text, does not count."""
-        from interplab.infra import backends
-        if not isinstance(e, backends.LaunchRefused):
+        in a loop, a few seconds apart. Any other error, or a different text, does not count."""
+        if not isinstance(e, project.current().hook("launch_refused")):
             return False
         with self.lock:
             self.refused_seen[error] = self.refused_seen.get(error, 0) + 1
             return self.refused_seen[error] >= self.refused_limit
+
+    # -- launch limit (opt-in ``max_launches``; the counter and its rules are in ``launch_counter``)
+    def _launched_workers(self):
+        """A floor under the count that does not depend on the counter file: worker folders whose session record shows a launch was begun."""
+        wroot = os.path.join(self.work, "workers")
+        n = 0
+        for wid in (os.listdir(wroot) if os.path.isdir(wroot) else []):
+            st = cio.read_json(os.path.join(wroot, wid, "session.json"), {}, missing_ok=True)
+            n += bool(isinstance(st, dict) and st.get("launch_started_at"))
+        return n
+
+    def launches_made(self):
+        """Instance allocations counted so far (0 when ``max_launches`` is off): the larger of the file's count (launches started plus slots
+        reserved for a worker that has not launched yet) and the worker folders that show a launch. Raises ``LaunchLimit`` when the file cannot be trusted."""
+        if self.max_launches is None:
+            return 0
+        with self.lock:
+            return max(LC.load(self.launch_limit_path)["allocations"], self._launched_workers())
+
+    def launch_block(self):
+        """None when one more launch is allowed; else why not (the limit is reached, or the counter cannot be trusted: fails closed)."""
+        if self.max_launches is None:
+            return None
+        try:
+            st = LC.load(self.launch_limit_path)
+            limit = LC.limit_of(st, self.max_launches)
+            made = max(st["allocations"], self._launched_workers())
+        except LC.LaunchLimit as e:
+            return f"launch counter unreadable: no launch ({str(e)[:160]})"
+        return "launch limit reached: no replacement host" if made >= limit else None
+
+    def launch_limit_reached(self):
+        return self.launch_block() is not None
+
+    def _launches_or_none(self):
+        try:
+            return self.launches_made()
+        except LC.LaunchLimit:
+            return None
+
+    def _take_launch(self, wid, why, reserve):
+        with self.lock:
+            return LC.take_slot(self.launch_limit_path, wid, why, self.max_launches, reserve=reserve, now=self.now)
+
+    def launch_gate(self, wid):
+        """``HostSession(before_launch=...)``: called right before each launch request of worker ``wid``. A fresh worker consumes the slot
+        reserved for it in ``start_worker``; any other launch (a re-attached worker whose recorded session is gone) counts as a new
+        allocation and is refused at the limit."""
+        if self.max_launches is None:
+            return
+        self._take_launch(wid, "launch request", reserve=False)
 
     def next_wid(self):
         wroot = os.path.join(self.work, "workers")
@@ -1602,10 +2080,18 @@ class Pool:
         nums = [int(m.group(1)) for m in (re.match(r"^w(\d+)$", x) for x in names) if m]
         return f"w{max(nums, default=0) + 1:02d}"
 
+    def worker_type(self):
+        if not self.rows_ahead:
+            return Worker
+        from interplab.infra.pool_stream import StreamWorker
+        return StreamWorker
+
     def start_worker(self, wid=None, resumed=False):
         with self.lock:
             wid = wid or self.next_wid()
-            w = Worker(self, wid, resumed)
+            if self.max_launches is not None and not resumed:
+                self._take_launch(wid, "worker start", reserve=True)    # counted before its thread, so no second start can slip in
+            w = self.worker_type()(self, wid, resumed)
             self.workers[wid] = w
         w.start()
         return w
@@ -1668,6 +2154,13 @@ class Pool:
                 return False, "held after a failed check", False
             if self.fatal:
                 return False, f"pool error: {self.fatal}", False
+            kept = [w.wid for w in self.workers.values() if w.keep_batch]
+            if kept:          # its GPU still runs and is still paid for, and a new worker would write to the same full disk
+                return False, (f"{', '.join(kept)} could not write here and its GPU was left open; make room on this disk and run the same "
+                               "command again to re-attach"), False
+            blocked = self.launch_block()
+            if blocked:
+                return False, blocked, False
             n_open = len(self.live_like())
             if n_open >= self.max_gpus:
                 return False, f"{n_open} GPUs up or booting; max_gpus {self.max_gpus}", self.max_gpus == 0
@@ -1688,7 +2181,7 @@ class Pool:
                 return False, str(e), True
             if n_acc is not None and n_acc + booting >= self.instance_limit:
                 return False, (f"{n_acc} instances live on the account and {booting} of ours booting; limit "
-                               f"{self.instance_limit} (the user's limit on GPU instances)"), True
+                               f"{self.instance_limit} (the limit on GPU instances)"), True
             return True, "", False
 
     # -- the tick
@@ -1713,8 +2206,10 @@ class Pool:
 
     def finished(self):
         with self.lock:
-            if self.live_like() or self.holding():
+            if self.live_like():
                 return False
+            if self.holding() and not self.launch_limit_reached():
+                return False       # hold-open mode waits for more units; at the launch limit no GPU can ever serve them, so it ends
             if not self.queue.unfinished():
                 return True
             ok, why, retry = self.can_launch()
@@ -1727,6 +2222,27 @@ class Pool:
         self.last_live_at = self.started
         added = self.queue.load(units_path)
         os.makedirs(os.path.join(self.work, "workers"), exist_ok=True)
+        if self.max_launches is not None:
+            try:
+                LC.start(self.launch_limit_path, self.max_launches, self.now)      # the POST layer reads the limit from this file
+            except LC.LaunchLimit as e:
+                self.log(f"launch counter: {e}")                                    # not repaired: every layer refuses a launch
+            self._env_before = cenv.get("LAUNCH_LIMIT_FILE")
+            os.environ[LC.ENV] = self.launch_limit_path                              # launch processes this pool starts count their POSTs in it
+        try:
+            return self._start_rest(units_path, added)
+        except BaseException:
+            self._restore_env()                                                      # end() will not run when start() raises: do not leak the variable
+            raise
+
+    def _restore_env(self):
+        if self.max_launches is not None and cenv.get("LAUNCH_LIMIT_FILE") == self.launch_limit_path:
+            if self._env_before is None:
+                os.environ.pop(LC.ENV, None)
+            else:
+                os.environ[LC.ENV] = self._env_before
+
+    def _start_rest(self, units_path, added):
         if not os.path.exists(os.path.join(self.work, "max_gpus.json")):
             cio.write_json(os.path.join(self.work, "max_gpus.json"), dict(max_gpus=self.initial_max_gpus))
         else:
@@ -1788,6 +2304,7 @@ class Pool:
             if w.thread is not None:
                 w.thread.join(timeout=self.close_timeout_s)
         self.ended = self.now()
+        self._restore_env()
         self.write_status(force=True)
         self.write_receipt()
         if self.progress is not None:
@@ -1836,7 +2353,9 @@ class Pool:
                         workers_live=len(self.by_state("live")), workers_booting=len(self.by_state("launching")),
                         usd_so_far=_usd(self.spent_usd()), usd_projected_worst_case=_usd(self.committed_usd()),
                         max_usd=self.max_usd, launch_note=self.launch_note,
-                        failed_units=self.queue.failed())
+                        failed_units=self.queue.failed(),
+                        **({} if self.max_launches is None else dict(max_launches=self.max_launches, launches_made=self._launches_or_none(),
+                                                                      launch_block=self.launch_block())))
 
     def write_status(self, force=False):
         now = self.now()
@@ -1858,13 +2377,22 @@ class Pool:
                     for w in ws]
         c = self.queue.counts()
         unknown = [r["worker"] for r in rows if r["cost_unknown"]]
-        out = dict(format_version=1, schema=SCHEMA, work=self.work, started=self.started, ended=self.ended,
+        out = dict(schema=SCHEMA, work=self.work, started=self.started, ended=self.ended,
                    total_usd=_usd(sum(r["cost_usd"] or 0 for r in rows)), max_usd=self.max_usd,
                    held_minutes=round(sum(r["held_minutes"] for r in rows), 3),
                    hold_usd=_usd(sum(r["hold_usd"] or 0 for r in rows)), holds=list(self.hold_log),
                    cost_unknown_workers=unknown, workers=rows, units=c, units_total=len(self.queue.units),
                    failed_units=self.queue.failed(),
                    leftover_units=[u for u in self.queue.unfinished()][:200],
+                   **({} if self.soft_minutes is None else dict(soft_deadline=dict(
+                       soft_minutes=self.soft_minutes, extension_minutes=self.extension_minutes, tail_minutes=self.tail_minutes,
+                       hard_minutes=self.max_minutes, extensions=list(self.extensions),
+                       refusals=list(self.extension_refusals)[:50]))),
+                   **({} if self.max_launches is None else dict(launch_limit=dict(
+                       max_launches=self.max_launches, launches_made=self._launches_or_none(),
+                       reached=self.launch_limit_reached(), block=self.launch_block(), file=LAUNCH_LIMIT_FILE))),
+                   **({} if self.setup_minutes is None else dict(setup_limit=dict(
+                       minutes=self.setup_minutes, strikes=self.setup_strikes, evidence_seconds=self.evidence_s))),
                    note=("total_usd adds each worker's receipt cost (cost_upper_bound_usd); a worker with an unknown "
                          "cost counts at its hard limit. receipts/<worker>.json holds each worker's receipt."))
         cio.write_json(os.path.join(self.work, "pool_receipt.json"), out)
@@ -1904,9 +2432,10 @@ def stage_key(kind, args):
 
 
 class OrderSession:
-    """The pool's one-GPU order session: a driver whose step sends whole orders one at a
+    """The pool's one-GPU order session (``--max-gpus 1``, the default): a driver whose step sends whole orders one at a
     time (``run(kind, args) -> main JSON``) holds one host open through the same ``gpu_transport.HostSession`` a pool
-    worker uses. A session recorded in the state layout below re-attaches:
+    worker uses. It keeps the state layout of the older one-session drivers, so a session
+    recorded by the old code re-attaches:
 
     - ``<work>/session.json`` holds the planned session info, written BEFORE the launch starts, and ``stages`` (stage key
       to orders-file numbers), written with the orders file fixed locally before anything is sent, so a restart sends
@@ -1921,13 +2450,13 @@ class OrderSession:
                  poll_s=None):
         self.work, self.cfg, self.backend, self.max_minutes, self.log = work, cfg, backend, float(max_minutes), log
         self._sleep, self._now = sleep, now
-        self.tick = float(tick if tick is not None else cfg["pool.tick_seconds"])
+        self.tick = float(tick if tick is not None else cfg["loop.tick_seconds"])
         self.poll_s = self.POLL_S if poll_s is None else poll_s
         os.makedirs(work, exist_ok=True)
         self.st_path = os.path.join(work, "session.json")
         self.session = self.hs = None
         self.host = GT.HostSession(self.st_path, os.path.join(work, "hs"), backend, cfg, self.max_minutes,
-                                   label="session", log=log, now=now, sleep=sleep, poll_s=self.poll_s,
+                                   closed="fresh", label="session", log=log, now=now, sleep=sleep, poll_s=self.poll_s,
                                    extra=dict(max_minutes=self.max_minutes))
 
     def open(self):
@@ -1995,6 +2524,13 @@ def parse_types(items, default_usd=None):
     return types, (max(rates) if rates else None)
 
 
+def make_shared_take(a, cfg, files, one_worker_usd, log=None):
+    """The pool's ``shared_take`` from the profile's entry: ``take(worker id)`` gives a warm host another session offers, or None. None when the
+    project has no GPU board or it is off. ``--no-shared-take`` turns it off for the run."""
+    fn = project.current().board_hook("shared_take")
+    return fn(a, cfg, files, one_worker_usd, log=log) if fn else None
+
+
 def step_backend_factory(kind, cfg, root, **kw):
     """One backend per worker, each made as a single-session driver makes its own (``gpu_transport.make_backend``), so a
     worker launches, caps, fetches and closes exactly as that driver's one session does today."""
@@ -2012,11 +2548,14 @@ def run_args(ap):
     ap.add_argument("--hourly-usd", type=amount, default=None, help="worst-case price per GPU hour (default: highest "
                                                                    "price in --gpu-types, else the config's)")
     ap.add_argument("--backend", choices=["lambda", "local", "fake-lambda"], default="lambda")
-    paid.add_flag(ap)
+    if project.current().strict:
+        paid.add_flag(ap)
     ap.add_argument("--allow-launch", action="store_true",
-                    help="only the session that holds the user's approval, after the go-ahead and the budget reservation (a launch spends money)")
+                    help="only the session that holds the user's approval, after the ledger reservation")
     ap.add_argument("--wait-capacity", type=amount, default=0, help="minutes each launch attempt searches for capacity "
                                                                    "(polls every 5 s); required for lambda")
+    ap.add_argument("--no-shared-take", action="store_true",
+                    help="do not take another session's offered warm GPU: always launch")
     ap.add_argument("--max-usd", type=amount, required=True, help="worst-case spend of the whole pool, boots included")
     ap.add_argument("--max-minutes", type=amount, required=True, help="each worker's hard limit, from its launch request")
     ap.add_argument("--batch-minutes", type=amount, default=15.0)
@@ -2039,26 +2578,29 @@ def build_pool(a, **over):
         except Exception:   # noqa: BLE001
             raise SystemExit("give --hourly-usd or a price in --gpu-types (TYPE:USD): the pool must project its spend")
     if a.backend == "lambda":
-        paid.require(getattr(a, "experimental", False))      # first: before any ledger read or network call
+        paid.require(getattr(a, "experimental", False))      # first: before any ledger read or network call (strict projects only)
         if not (a.allow_launch and a.wait_capacity):
-            raise SystemExit("a Lambda run needs --allow-launch and --wait-capacity <minutes> (AGENTS.md), after the "
-                             "the user's go-ahead and the ledger reservation")
+            raise SystemExit("a Lambda run needs --allow-launch and --wait-capacity <minutes>, after the "
+                             "user's go-ahead and the ledger reservation")
+        if types and not project.current().strict:      # a strict project hands them to the backend as an argument
+            os.environ[project.current().launch_types_env] = " ".join(types)   # the launch's own type list (the profile's lambda_backend reads it)
     one = a.max_minutes / 60 * rate
     if one > a.max_usd + 1e-9:
         raise SystemExit(f"--max-minutes {a.max_minutes:g} at {rate:.2f} USD/h is {one:.2f} USD for one worker, above "
                          f"--max-usd {a.max_usd:g}")
     files = list(adapter.host_files() if hasattr(adapter, "host_files") else GT.host_files())
-    from interplab.infra import backends
     kw = dict(max_gpus=a.max_gpus, max_usd=a.max_usd, max_minutes=a.max_minutes, hourly_usd=rate,
               batch_minutes=a.batch_minutes, min_work_minutes=a.min_work_minutes,
               wait_capacity=a.wait_capacity, stall_minutes=a.stall_minutes, tick_s=a.tick_seconds,
-              open_poll_s=a.poll_seconds, fatal_types=(backends.LaunchRefused,),
+              open_poll_s=a.poll_seconds, fatal_types=(project.current().hook("launch_refused"),),
               instance_count=GT.live_instance_count if a.backend == "lambda" else None)
+    if a.backend == "lambda" and not getattr(a, "no_shared_take", False):
+        kw["shared_take"] = make_shared_take(a, cfg, files, one)
     kw.update(over)
     factory = step_backend_factory(a.backend, cfg, os.path.join(a.work, "sessions"), allow=a.allow_launch,
                                    wait_capacity=a.wait_capacity, hourly_usd=rate, python=a.python, files=files,
                                    max_usd=min(a.max_usd, one) if a.backend == "lambda" else None,
-                                   types=types or None)      # --gpu-types names the launch's types (else the config's)
+                                   **(dict(types=types) if types and project.current().strict else {}))
     pool = Pool(a.work, adapter, factory, **kw)
     return pool
 

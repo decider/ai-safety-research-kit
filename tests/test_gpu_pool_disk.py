@@ -143,7 +143,8 @@ def test_take_early_moves_and_leaves_a_tombstone(tmp_path):
 
 def _manifest(raw, rel, data):
     os.makedirs(raw, exist_ok=True)
-    m = dict(files={rel: dict(sha256=nm_orders.sha256_bytes(data), size=len(data), verified=True, evicted=True)})
+    sha = nm_orders.sha256_bytes(data)
+    m = dict(files={rel: dict(sha256=sha, readback_sha256=sha, size=len(data), verified=True, evicted=True)})
     with open(os.path.join(raw, HS.MANIFEST), "w") as fh:
         json.dump(m, fh)
 
@@ -319,7 +320,10 @@ def test_the_pool_work_dir_is_the_hf_sync_raw_root(tmp_path):
             return {f"{prefix.rsplit('/results', 1)[0]}/results/u001/part.npz": len(data)}
 
         def download(self, path, dest):
-            raise AssertionError("no download expected")
+            assert path == "studies/t/results/u001/part.npz"
+            with open(dest, "wb") as fh:
+                fh.write(data)
+            return dest
     sync = HS.HfSync(raw, "studies/t", evict=True, io=FakeIO(), log=quiet)
     assert sync._sync(["u001"]) is True
     assert not os.path.exists(dest)                                     # evicted
@@ -374,3 +378,80 @@ def test_the_free_disk_guard_has_one_default_of_one_gb(monkeypatch):
     # ensure_free reads it: 2 GB free passes under the 1 GB default, waits under a 3.5 GB override
     monkeypatch.delenv("INTERPLAB_MIN_FREE_GB")
     assert HS.ensure_free("/nonexistent-root", free=lambda: 2e9, log=quiet) == 2e9
+
+
+# ------------------------------------------------------------------------------------------------ gateway errors
+def _worker(tmp_path, net_tries):
+    import types
+    rig = Rig(tmp_path, [0.0], n=1)
+    rig.pool.net_tries = net_tries
+    rig.pool.sleeps = []
+    rig.pool.sleep = rig.pool.sleeps.append
+    said = []
+    w = GP.Worker.__new__(GP.Worker)
+    w.pool, w.say = rig.pool, said.append
+    return w, rig.pool, said
+
+
+def _http(code):
+    import urllib.error
+    return urllib.error.HTTPError("http://jupyter/api", code, "boom", {}, None)
+
+
+def test_gateway_errors_are_retried_even_when_a_launcher_sets_one_net_try(tmp_path):
+    """One 502 from the Jupyter proxy must not end a worker, also with net_tries=1."""
+    w, pool, said = _worker(tmp_path, 1)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) <= 2:
+            raise _http(502)
+        return "ok"
+    assert w.net(flaky) == "ok" and len(calls) == 3
+    assert pool.sleeps == [8.0, 16.0] and sum("502" in m for m in said) == 2        # each retry is logged, with backoff
+    reset = []
+
+    def drop():
+        reset.append(1)
+        if len(reset) == 1:
+            raise ConnectionResetError("reset by peer")
+        return "ok"
+    assert w.net(drop) == "ok" and len(reset) == 2
+
+
+def test_gateway_retry_gives_up_after_five_tries_about_two_minutes(tmp_path):
+    w, pool, _ = _worker(tmp_path, 1)
+    calls = []
+
+    def always():
+        calls.append(1)
+        raise _http(504)
+    with pytest.raises(Exception) as err:
+        w.net(always)
+    assert err.value.code == 504 and len(calls) == 5 and pool.sleeps == [8.0, 16.0, 32.0, 64.0]   # 120 s in all
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 500])
+def test_real_http_errors_stay_fatal(tmp_path, code):
+    w, pool, _ = _worker(tmp_path, 1)
+    calls = []
+
+    def bad():
+        calls.append(1)
+        raise _http(code)
+    with pytest.raises(Exception):
+        w.net(bad)
+    assert len(calls) == 1 and pool.sleeps == []
+
+
+def test_the_default_pool_keeps_its_own_retries(tmp_path):
+    w, pool, _ = _worker(tmp_path, 8)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise _http(502)
+        return "ok"
+    assert w.net(flaky) == "ok" and pool.sleeps == [pool.net_wait_s] * 2           # ordinary 30 s waits, no extra layer

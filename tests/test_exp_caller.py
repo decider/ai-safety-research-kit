@@ -100,6 +100,8 @@ def test_test_mode_gives_the_smoke_mock_never_the_real_caller(tmp_path, monkeypa
 
 
 def test_a_study_with_an_api_cap_needs_the_judge_key_before_a_real_run(tmp_path, monkeypatch):
+    for name in ("INTERPLAB_ANTHROPIC_KEY", "FACTORY_ANTHROPIC_KEY"):
+        monkeypatch.delenv(name, raising=False)
     exp = exp_for(tmp_path, doc())
     msgs = [str(p) for p in exp.api_key_problems()]
     assert len(msgs) == 1 and "INTERPLAB_ANTHROPIC_KEY" in msgs[0]

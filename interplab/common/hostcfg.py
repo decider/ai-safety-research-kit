@@ -12,6 +12,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 HOST_CONFIG = os.path.join(ROOT, "interplab", "config", "host_config.json")
 
 
+def host_config():
+    """The path of the kit's host config."""
+    return HOST_CONFIG
+
+
 def build_cfg(host_modules, overrides=None, extra=None, *, test=None, tiny_model=True, config=HOST_CONFIG):
     """``nm_config.load(config)`` with, in this order: ``host_modules`` added to ``job.handler_modules`` (new ones
     only, order kept), ``overrides``, then under test (with ``tiny_model``) ``model.run = model.tiny``, then

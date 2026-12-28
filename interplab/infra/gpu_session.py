@@ -2,9 +2,9 @@
 
 - prelaunch_check(): refuses a job dir that holds a key pattern or a key's value, a host file that imports `interplab`
   or reads a key variable, a repo the host reads that is gated, private or unpinned, or a bundle above the
-  user-data limit (no credentials on GPU hosts; hosts read only pinned, public, ungated repos).
-- launch_command(): `python -m interplab.core.launch start ...` for a host job. The tests never
-  run it; a launch needs the user's confirmation and a budget reservation first, because it spends money.
+  user-data limit.
+- launch_command(): `python -m interplab.core.launch start ...` for a host job. This module never
+  runs it; a launch needs the user's confirmation and a ledger reservation first.
 - Transports: LambdaTransport talks to a live session through its Jupyter API (interplab/infra/lambda_session.py);
   interplab.smoke.common.LocalHost emulates one on a directory. Both offer jlist, jget and jput.
 - Handshake: new files only. Orders files get the next free number; a file's text is fixed and kept locally before
@@ -20,6 +20,8 @@ import shutil
 import sys
 import time
 
+from interplab.common import env as cenv
+from interplab.common import paid, project
 from interplab.host import nm_config, nm_orders
 
 SERVE_RUNS = ("python nm_job.py serve", "python runner.py finish")
@@ -43,28 +45,19 @@ def _import_fallbacks(tree):
 
 
 def host_file_problems(path, key_vars):
-    """A host Python file must not import ``interplab`` (the package is not on the GPU host) and must not name a key
-    variable (os.environ, getenv, ...). One import is allowed: a sibling from ``interplab.host`` inside an ``except
-    ImportError`` handler, the fallback that makes the same file work on the sandbox::
-
-        try:
-            import nm_hooks                      # on the GPU host the files sit side by side
-        except ImportError:
-            from interplab.host import nm_hooks   # on the sandbox they are in the package
-    """
-    with open(path, "rb") as f:
-        return host_source_problems(os.path.basename(path), f.read(), key_vars)
+    """A host Python file must not import the project's own package (it is not on the host) and must not name a key variable (os.environ, getenv, ...)."""
+    return host_source_problems(os.path.basename(path), open(path).read(), key_vars)
 
 
 def host_source_problems(name, source, key_vars):
-    """``host_file_problems`` for source text (str or bytes) already in memory, under the file name ``name``. A caller
-    that sends bytes checks exactly those bytes, not the file on disk, which could change in between."""
+    """``host_file_problems`` for source (text or bytes) already in memory, under the file name ``name``."""
     try:
         tree = ast.parse(source, filename=name)
     except (SyntaxError, ValueError) as e:
         return [f"{name}: does not parse ({e})"]
     out = []
     keys = set(key_vars)
+    package = project.current().package
     fallback = _import_fallbacks(tree)
 
     def allowed(node, module):
@@ -72,8 +65,8 @@ def host_source_problems(name, source, key_vars):
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             out += [f"{name}:{node.lineno}: imports {a.name}" for a in node.names
-                    if a.name.split(".")[0] == "interplab" and not allowed(node, a.name)]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] == "interplab":
+                    if a.name.split(".")[0] == package and not allowed(node, a.name)]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and (node.module or "").split(".")[0] == package:
             if not allowed(node, node.module):
                 out.append(f"{name}:{node.lineno}: imports from {node.module}")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in keys:
@@ -85,27 +78,14 @@ SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
 
 
 def secret_vars(key_vars, env):
-    """The variables whose value must never leave this machine: the named ``key_vars`` plus every variable in ``env``
-    whose NAME looks like a secret (contains KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL, any case). Only those set to
-    at least 8 characters count. {name: value}."""
-    out = {v: env[v] for v in key_vars if env.get(v) and len(env[v]) >= 8}
+    """The variables whose value must never leave this machine: the named ``key_vars`` (under either prefix of common/env.py) and, in a strict project,
+    every variable in ``env`` whose NAME looks like a secret (contains KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL, any case). Only those set to at least 8
+    characters count. {name: value}."""
+    named = set(key_vars) | {p + v.removeprefix(q) for v in key_vars for q in cenv.PREFIXES if v.startswith(q) for p in cenv.PREFIXES}
+    out = {v: env[v] for v in named if env.get(v) and len(env[v]) >= 8}
+    if not project.current().strict:
+        return out
     out.update({k: v for k, v in env.items() if SECRET_NAME.search(k) and isinstance(v, str) and len(v) >= 8})
-    return out
-
-
-def key_problems(job_dir, patterns, key_vars, env=None):
-    """Files in job_dir that hold a key pattern (config host.key_patterns) or the value of a key variable in env."""
-    env = os.environ if env is None else env
-    regs = [re.compile(p.encode()) for p in patterns]
-    values = [(k, v.encode()) for k, v in sorted(secret_vars(key_vars, env).items())]
-    out = []
-    for root, _, files in os.walk(job_dir):
-        for f in files:
-            p = os.path.join(root, f)
-            data = open(p, "rb").read()
-            rel = os.path.relpath(p, job_dir)
-            out += [f"{rel}: matches key pattern {r.pattern.decode()}" for r in regs if r.search(data)]
-            out += [f"{rel}: holds the value of {v}" for v, val in values if val in data]
     return out
 
 
@@ -137,23 +117,13 @@ def file_key_problems(path, patterns, key_vars, env=None, chunk=1 << 20, overlap
     return sorted(set(found), key=found.index)
 
 
-def bytes_key_problems(name, data, patterns, key_vars, env=None):
-    """The same check for bytes already in memory, such as a file read once to be sent: the bytes checked are the bytes
-    sent, so a file swapped on disk between the read and the check cannot carry a key past it."""
-    env = os.environ if env is None else env
-    found = [f"{name}: matches key pattern {p}" for p in patterns if re.search(p.encode(), data)]
-    return found + [f"{name}: holds the value of {k}" for k, v in sorted(secret_vars(key_vars, env).items())
-                    if v.encode() in data]
-
-
 def launch_key_problems(job, commands, uploads, env=None):
     """What would carry a key off this machine with a launch: the value of a key variable that is set, or text shaped
     like a key, in a file of the job folder, in a command line run on the host (``commands``: (label, text) pairs), or
     in a file uploaded to it. Each line names the place and the variable, never the value. The names and shapes are
     the host config's (`host.key_vars`, `host.key_patterns`). An upload that is not a file yet is a problem too: it
     could not be checked, and the host would wait for it while it bills."""
-    from interplab.common.hostcfg import HOST_CONFIG
-    cfg = nm_config.load(HOST_CONFIG, test=False)
+    cfg = nm_config.load(project.current().hook("host_config")(), test=False)
     names, shapes = cfg["host.key_vars"], cfg["host.key_patterns"]
     out = key_problems(job, shapes, names, env) if job and os.path.isdir(job) else []
     for label, text in commands:
@@ -170,6 +140,39 @@ KEY_REFUSAL = ("Nothing was launched. A GPU host holds no credentials: take the 
                "and let the host read only public, pinned repositories")
 
 
+def code_problems(cfg, files, env=None):
+    """The launch's key and host file checks for code that goes to a host already running (a resume after a hold). ``files``: (name, bytes) pairs, the exact
+    bytes that will be sent, so a file changed on disk after it was read cannot slip past. ``cfg`` None (an adapter without a host config): the project's own lists."""
+    if cfg is None:
+        cfg = nm_config.load(project.current().hook("host_config")(), test=False)
+    env = os.environ if env is None else env
+    shapes, names = cfg["host.key_patterns"], cfg["host.key_vars"]
+    values = [(k, v.encode()) for k, v in sorted(secret_vars(names, env).items())]
+    out = []
+    for name, data in files:
+        out += [f"{name}: matches key pattern {p}" for p in shapes if re.search(p.encode(), data)]
+        out += [f"{name}: holds the value of {v}" for v, val in values if val in data]
+        if name.endswith(".py"):
+            out += host_source_problems(name, data, names)
+    return out
+
+
+def key_problems(job_dir, patterns, key_vars, env=None):
+    """Files in job_dir that hold a key pattern (config host.key_patterns) or the value of a key variable in env."""
+    env = os.environ if env is None else env
+    regs = [re.compile(p.encode()) for p in patterns]
+    values = [(k, v.encode()) for k, v in sorted(secret_vars(key_vars, env).items())]
+    out = []
+    for root, _, files in os.walk(job_dir):
+        for f in files:
+            p = os.path.join(root, f)
+            data = open(p, "rb").read()
+            rel = os.path.relpath(p, job_dir)
+            out += [f"{rel}: matches key pattern {r.pattern.decode()}" for r in regs if r.search(data)]
+            out += [f"{rel}: holds the value of {v}" for v, val in values if val in data]
+    return out
+
+
 def hf_repo_info(repo, revision, kind="model"):
     """Public metadata of a repo at a revision, read without a token: {"gated", "private", "sha"}."""
     from huggingface_hub import HfApi
@@ -179,8 +182,7 @@ def hf_repo_info(repo, revision, kind="model"):
 
 
 def repo_problems(repos, repo_info=hf_repo_info):
-    """Each repo the host reads must be pinned to a commit, public and ungated (pinned so the bytes cannot change; public and ungated because a host holds no
-    credentials and so cannot fetch anything private)."""
+    """Each repo the host reads must be pinned to a commit, public and ungated."""
     out = []
     for r in repos:
         name, rev, kind = r["repo"], r.get("revision"), r.get("type", "model")
@@ -249,10 +251,12 @@ def setup_command(cfg):
     """The host --setup: the pinned packages (pins.host_packages), with retries as launch.py SETUP has, then the
     model prefetch (prefetch_command)."""
     pkgs = " ".join(f'"{p}"' for p in cfg["pins.host_packages"])
+    engine_env = project.current().extra("engine_env")
+    ahead, wait = engine_env.boot_lines(cfg) if engine_env else ("", "")       # empty unless the study turned hardware.engine_ahead on
     # `bt` is the boot script's phase clock (lambda_session.boot_script); a no-op anywhere else
     return ("type bt >/dev/null 2>&1 || bt() { :; }; bt pip_start; "
             "export UV_HTTP_TIMEOUT=120 UV_CONCURRENT_DOWNLOADS=4; for i in 1 2 3; do timeout 900 uv pip install "
-            f"{pkgs} && break; echo \"setup retry $i\"; done; bt pip_end; bt weights_start; " + prefetch_command(cfg))
+            f"{pkgs} && break; echo \"setup retry $i\"; [ \"$i\" -lt 3 ] || SETUP_FAILED=packages; done; bt pip_end; " + ahead + "bt weights_start; " + prefetch_command(cfg) + wait)
 
 
 # ------------------------------------------------------------------------------------------------------ launch
@@ -260,8 +264,7 @@ def launch_command(spec_path, session_dir, files, cfg, max_minutes, types=None, 
                    wait_capacity=0, runs=SERVE_RUNS, fetch=(), max_hourly_usd=None):
     """The `interplab.core.launch start` command line of a host job. ``runs`` and ``fetch``: the
     shared host's own (interplab/infra/shared_host.py); the defaults are a host job's."""
-    cmd = [sys.executable, "-m", "interplab.core.launch", "start", "--allow-launch", "--experimental", "--spec", spec_path,
-           "--session", session_dir,
+    cmd = [sys.executable, "-m", project.current().module("core.launch"), "start", *paid.checked_flags(), "--spec", spec_path, "--session", session_dir,
            "--types", *(types or cfg["host.instance_types"]), "--max-minutes", str(max_minutes),
            "--setup", setup_command(cfg)]
     for f in files:
@@ -284,12 +287,13 @@ def launch_command(spec_path, session_dir, files, cfg, max_minutes, types=None, 
 def prepare_job_files(prep_dir, cfg, run_id, host_files, max_minutes, name="nm_phase"):
     """Write the effective config, job.json and the spec for a launch into prep_dir; return (spec, --file list)."""
     os.makedirs(prep_dir, exist_ok=True)
-    cfg_path = cfg.write(os.path.join(prep_dir, "host_config.json"))
+    cfg_path = cfg.write(os.path.join(prep_dir, os.path.basename(project.current().hook("host_config")())))
     job_path = os.path.join(prep_dir, "job.json")
     nm_orders.atomic_write(job_path, json.dumps(dict(run_id=run_id, max_minutes=max_minutes)))
     spec = os.path.join(prep_dir, "spec_nm.json")
     nm_orders.atomic_write(spec, json.dumps({"name": name}))
-    return spec, list(host_files) + [cfg_path, job_path]
+    from interplab.core.job_util import shipped
+    return spec, [shipped(f) for f in host_files] + [cfg_path, job_path]
 
 
 def preview_job_dir(prep_dir, spec, files):
@@ -298,11 +302,11 @@ def preview_job_dir(prep_dir, spec, files):
     job = os.path.join(prep_dir, "job_preview")
     shutil.rmtree(job, ignore_errors=True)
     os.makedirs(job)
-    from interplab.core.job_util import copy_runner
+    from interplab.core.job_util import copy_runner, shipped
     copy_runner(job)
     shutil.copy(spec, os.path.join(job, "spec.json"))
     for f in files:
-        shutil.copy(f, job)
+        shutil.copy(shipped(f), job)
     return job
 
 
@@ -328,7 +332,9 @@ class LambdaTransport:
         return self._j
 
     def jlist(self):
-        return self.ls.jlist(self._jupyter(), self.sub) if self.sub else self.ls.jlist(self._jupyter())
+        names = self.ls.jlist(self._jupyter(), self.sub) if self.sub else self.ls.jlist(self._jupyter())
+        self.s.notebook_answered()             # the first call the pool makes; it matters only under the opt-in silent-host limit
+        return names
 
     def jget(self, name, binary=False, timeout=None):
         extra = {} if timeout is None else {'timeout': timeout}
@@ -461,7 +467,8 @@ class Handshake:
             doc = json.loads(self.t.jget(nm_orders.index_name(n)))
             bad = nm_orders.check_index(doc, n)
             if bad:
-                raise RuntimeError(f"index {n} breaks the order-file format: {bad}")
+                rule = "the order-file format" if project.current().strict else "C11"      # callers of a non-strict project match the short tag
+                raise RuntimeError(f"index {n} breaks {rule}: {bad}")
             for r in doc["results"]:
                 self._fetch_verified(r, early_dir)
             self.indexed[str(n)] = doc
@@ -470,6 +477,14 @@ class Handshake:
         return new
 
     def _fetch_verified(self, r, early_dir):
+        from contextlib import nullcontext
+        recorder=getattr(self,'io_recorder',None)
+        fields=dict(filename=r['name'],bytes=r['bytes'],**getattr(self,'telemetry_context',lambda:{})()) if recorder else {}
+        span=recorder.span('result_materialization',fields) if recorder else nullcontext({})
+        with span as metrics:
+            return self._fetch_verified_body(r,early_dir,metrics)
+
+    def _fetch_verified_body(self, r, early_dir, metrics):
         dst = self.result_path(r["name"])   # a subclass may place a result elsewhere (interplab/infra/gpu_pool.py)
         for cand in [dst] + ([os.path.join(early_dir, r["name"])] if early_dir else []):
             if os.path.exists(cand) and os.path.getsize(cand) == r["bytes"] and nm_orders.sha256_file(cand) == r["sha256"]:
@@ -481,14 +496,17 @@ class Handshake:
                     except OSError:
                         import shutil
                         shutil.copy(cand, dst)
+                metrics['state']='cached_local'if cand==dst else'cached_early'
                 return dst
-        if not os.path.exists(dst) and self.accepted_without_file(dst, r):   # hf-sync holds a verified copy
+        if not os.path.exists(dst) and self.accepted_without_file(dst, r):
+            metrics['state']='evicted_verified'   # hf-sync holds it, verified by size and sha256: no second download
             return dst
         self.before_download(r)
         for attempt in range(3):
             data = self.t.jget(r["name"], binary=not r["name"].endswith((".json", ".jsonl", ".txt")))
             if len(data) == r["bytes"] and nm_orders.sha256_bytes(data) == r["sha256"]:
                 nm_orders.atomic_write(dst, data)
+                metrics['state']='downloaded'
                 return dst
             time.sleep(1 + attempt)
         raise RuntimeError(f"{r['name']}: sha256 or size does not match its index after 3 fetches")

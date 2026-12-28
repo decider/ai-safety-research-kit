@@ -82,7 +82,7 @@ def test_pytest_itself_refuses_in_a_locked_checkout(tmp_path):
         """))
         _write(tmp_path, sleeper.pid, "livestudy")
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)],
-                           capture_output=True, text=True, cwd=root)
+                           capture_output=True, text=True, cwd=live_lock.HERE.parents[2])
         assert r.returncode != 0 and "livestudy" in (r.stdout + r.stderr) and "1 passed" not in r.stdout
     finally:
         sleeper.kill()

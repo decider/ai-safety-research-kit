@@ -14,11 +14,16 @@ import importlib.util
 import os
 import shutil
 import tempfile
+from pathlib import Path
+
+from interplab.common import env as settings
 
 MARKER = ".interplab-pytest-basetemp"
+OLD_MARKER = ".factory-pytest-basetemp"        # folders that runs before the move marked
 TORCH_SKIP_LIMIT = 20
 LOW_DISK_GB = 3.0
-ALLOW_NO_TORCH = "INTERPLAB_ALLOW_NO_TORCH"
+ALLOW = "ALLOW_NO_TORCH"
+ALLOW_NO_TORCH = "INTERPLAB_" + ALLOW
 INSTALL_TORCH = ("uv pip install torch==2.8.0 transformers==5.22.1 accelerate==1.10.1 --torch-backend cpu")
 
 
@@ -40,7 +45,7 @@ def torch_skips(reports):
 
 
 def allowed(env=None):
-    return (os.environ if env is None else env).get(ALLOW_NO_TORCH) == "1"
+    return settings.on(ALLOW, env)
 
 
 def torch_problem(n_skips, missing, env=None, limit=TORCH_SKIP_LIMIT):
@@ -50,6 +55,17 @@ def torch_problem(n_skips, missing, env=None, limit=TORCH_SKIP_LIMIT):
     return (f"{n_skips} tests or modules skipped because torch is not installed for this Python, so this run is not a "
             f"merge gate. Install pinned CPU torch ({INSTALL_TORCH}) or use a venv that has it; {ALLOW_NO_TORCH}=1 accepts "
             "a torch-less run.")
+
+
+def whole_suite(config):
+    """No test paths given (pytest falls back to testpaths), or the tests folder or the repo root given."""
+    import pytest
+    source = getattr(getattr(pytest.Config, "ArgsSource", None), "TESTPATHS", object())
+    if getattr(config, "args_source", None) == source:
+        return True
+    root = Path(str(config.rootpath)).resolve()
+    here = Path(str(config.invocation_params.dir))
+    return any((here / a.split("::")[0]).resolve() in (root, root / "tests") for a in config.args)
 
 
 def start_problem(whole_suite, missing, env=None):
@@ -84,7 +100,7 @@ def basetemp_problem(basetemp, rootdir, home=None):
         why = "is a file"
     elif os.path.lexists(os.path.join(p, ".git")):
         why = "holds .git (a checkout or worktree)"
-    elif os.path.isdir(p) and os.listdir(p) and not os.path.exists(os.path.join(p, MARKER)):
+    elif os.path.isdir(p) and os.listdir(p) and not any(os.path.exists(os.path.join(p, m)) for m in (MARKER, OLD_MARKER)):
         why = f"already holds files that no earlier test run here made (no {MARKER} in it)"
     else:
         return None

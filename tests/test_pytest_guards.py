@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-import conftest
 from interplab.common import pytest_guards as PG
 
 REPO = Path(__file__).resolve().parents[1]
@@ -52,12 +51,12 @@ def test_whole_suite_means_testpaths_the_tests_folder_or_the_root(tmp_path):
     root = tmp_path / "repo"
     (root / "tests").mkdir(parents=True)
     S = pytest.Config.ArgsSource
-    assert conftest._whole_suite(cfg(["tests"], S.TESTPATHS, root, root))
-    assert conftest._whole_suite(cfg(["tests"], S.ARGS, root, root))
-    assert conftest._whole_suite(cfg(["."], S.ARGS, root, root))
-    assert conftest._whole_suite(cfg([".."], S.ARGS, root, root / "tests"))
-    assert not conftest._whole_suite(cfg(["tests/test_x.py"], S.ARGS, root, root))
-    assert not conftest._whole_suite(cfg(["tests/test_x.py::test_a"], S.ARGS, root, root))
+    assert PG.whole_suite(cfg(["tests"], S.TESTPATHS, root, root))
+    assert PG.whole_suite(cfg(["tests"], S.ARGS, root, root))
+    assert PG.whole_suite(cfg(["."], S.ARGS, root, root))
+    assert PG.whole_suite(cfg([".."], S.ARGS, root, root / "tests"))
+    assert not PG.whole_suite(cfg(["tests/test_x.py"], S.ARGS, root, root))
+    assert not PG.whole_suite(cfg(["tests/test_x.py::test_a"], S.ARGS, root, root))
 
 
 # ---------------------------------------------------------------------------------------------------- basetemp

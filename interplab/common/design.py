@@ -8,14 +8,15 @@ import copy
 import json
 import os
 
+from interplab.common import env
 from interplab.host.nm_orders import sha256_file
 
 RELAX = ("replace", "update", "merge", None)
 
 
 def is_test():
-    """True under ``INTERPLAB_TEST=1`` (CPU tests with the tiny model)."""
-    return os.environ.get("INTERPLAB_TEST") == "1"
+    """True under ``INTERPLAB_TEST=1`` or the older ``FACTORY_TEST=1`` (CPU tests with the tiny model)."""
+    return env.on("TEST")
 
 
 def deep_merge(base, new):

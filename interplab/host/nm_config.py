@@ -133,6 +133,18 @@ class Config:
             return self[name]
         return default
 
+    def value(self, name):
+        """cfg.value(name) == cfg[name]."""
+        return self[name]
+
+    def entry(self, name):
+        return dict(self.doc[name], value=self[name])
+
+    def section(self, prefix):
+        """{rest_of_name: value} for every entry under `prefix.`"""
+        p = prefix.rstrip(".") + "."
+        return {k[len(p):]: v for k, v in self.values.items() if k.startswith(p)}
+
     def model_pin(self):
         """The pin `model.run` names: {repo, revision, tokenizer_repo, tokenizer_revision, key, shape}."""
         pin = dict(self[self["model.run"]])
@@ -204,14 +216,35 @@ def load(path, test=None, overrides=None):
     with open(path) as fh:
         doc = json.load(fh, object_pairs_hook=_no_duplicates)
     if test is None:
-        test = os.environ.get("INTERPLAB_TEST") == "1"
+        test = "1" in (os.environ.get("INTERPLAB_TEST"), os.environ.get("FACTORY_TEST"))
     return Config(doc, test=test, overrides=overrides)
 
 
-def default_path():
-    """config/host_config.json beside this package in the repo, or host_config.json beside this file on the host."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    for p in (os.path.join(os.path.dirname(here), "config", "host_config.json"), os.path.join(here, "host_config.json")):
+CONFIG_NAMES = ("host_config.json", "phase1.json")        # the second is the older name; a job folder holds one of them
+
+
+def find(folder):
+    """The path of the config file in a job or slot folder, whichever of ``CONFIG_NAMES`` it has."""
+    for name in CONFIG_NAMES:
+        p = os.path.join(folder, name)
         if os.path.exists(p):
             return p
-    raise FileNotFoundError("host_config.json not found")
+    raise FileNotFoundError(f"no config file ({' or '.join(CONFIG_NAMES)}) in {folder}")
+
+
+def first(cfg, *names):
+    """The value of the first entry of ``names`` that the config holds (an entry that was renamed has two names)."""
+    for name in names[:-1]:
+        try:
+            return cfg[name]
+        except KeyError:
+            pass
+    return cfg[names[-1]]
+
+
+def default_path():
+    """The project's config file on the machine that sends the work, or the one beside this file on the host."""
+    if __package__:
+        from ..common import project
+        return project.current().hook("host_config")()
+    return find(os.path.dirname(os.path.abspath(__file__)))

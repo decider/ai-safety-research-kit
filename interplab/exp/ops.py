@@ -28,6 +28,8 @@ import os
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
+from interplab.common import project
+
 ORDER_KIND = "exp_ops"
 HOST_MODULE = "nm_exp_ops"
 
@@ -68,6 +70,10 @@ for _s in (
     OpSpec("echo", gpu=False, about="returns its args (tests and plumbing checks)"),
     OpSpec("generate", generates=True, samples=True, about="sample replies for chat prompts; keeps thinking and "
                                                            "whether each reply hit max_new_tokens"),
+    OpSpec("draw", generates=True, samples=True,
+           minutes_per_unit=lambda args: float(args.get("minutes", 0.02 * len(args.get("rows") or [1]))),
+           about="many chat replies from a pinned vLLM server, one or more sampled turns a row, with exact prompt and reply "
+                 "token ids for replay (host/nm_draw.py)"),
     OpSpec("agent_episode", generates=True, samples=True,
            about="multi-turn episode: a model, a tool environment (file_workspace, code_sandbox) and limits"),
     OpSpec("api_agent_episode", generates=True, gpu=False, samples=True,
@@ -88,11 +94,13 @@ BUILTIN = frozenset(OPS)
 # The unit arguments each built-in op reads (rule ``ops_support_args``). "name=a|b" limits the values; "*" takes any.
 for _name, _acc in dict(
         echo=("*",),
-        generate=("prompts", "max_new_tokens", "temperature", "n", "enable_thinking", "backend=hf"),
+        generate=("prompts", "max_new_tokens", "temperature", "n", "return_ids", "batch_ids", "adapter=base|organism|twin", "enable_thinking", "backend=hf",
+                  "prompt_ids", "prompt_ids_sha256"),
+        draw=("rows", "max_new_tokens", "temperature", "top_p", "top_k", "thinking", "gen", "stage=install|start", "minutes"),
         agent_episode=("env", "task", "limits", "temperature", "enable_thinking", "backend=hf"),
         api_agent_episode=("model", "effort", "env", "task", "limits"),
         record=("texts", "layers", "neurons", "reduce=max|mean|last|none", "inputs", "chunk_tokens",
-                "dtype=float16|float32"),
+                "dtype=float16|float32", "adapter=base|organism|twin", "resid_layers"),
         ablate=("prompts", "targets", "foils", "neurons", "baseline"),
         steer=("prompts", "targets", "foils", "neurons", "mode=set|add", "value", "scope"),
         score_text=("texts", "neurons"),
@@ -101,7 +109,8 @@ for _name, _acc in dict(
 
 # The args each built-in op cannot run without: a unit that lacks one fails when its wave is built, not on the host.
 for _name, _req in dict(
-        generate=("prompts", "max_new_tokens"),
+        generate=("prompts|prompt_ids", "max_new_tokens"),
+        draw=("rows", "max_new_tokens", "temperature", "gen"),
         agent_episode=("env", "task", "limits"),
         api_agent_episode=("model", "env", "task", "limits"),
         record=("texts|inputs",),
@@ -127,7 +136,7 @@ def plugin_problems(paths) -> list[str]:
     """What is wrong with a study's op files, as plain messages: a missing file, a name that would shadow a kit host
     file, or a file with no ``EXP_OPS``/``EXP_BATCH_OPS`` table. Reads the files as text; nothing is imported."""
     import ast
-    from interplab.infra.backends import host_files
+    host_files = project.current().hook("host_files")
     taken = {module_name(p) for p in host_files()} | {"runner", "spec", "job"}
     out, seen = [], set()
     for p in paths:
@@ -156,7 +165,15 @@ def plugin_problems(paths) -> list[str]:
 
 def _host_check(path):
     """What the pre-launch check would refuse in this op file, found now and not at the launch."""
-    from interplab.common.hostcfg import HOST_CONFIG
     from interplab.host import nm_config
     from interplab.infra import gpu_session
-    return gpu_session.host_file_problems(path, nm_config.load(HOST_CONFIG, test=False)["host.key_vars"])
+    return gpu_session.host_file_problems(path, nm_config.load(project.current().hook("host_config")(), test=False)["host.key_vars"])
+
+
+def _project_ops():
+    fn = project.current().extra("ops")       # the project's own ops, registered beside the shared ones
+    if fn:
+        fn()
+
+
+_project_ops()

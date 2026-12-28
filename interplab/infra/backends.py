@@ -14,13 +14,14 @@ import subprocess
 import sys
 import time
 
+from interplab.common import project
 from interplab.infra import gpu_session
 
 
 def host_files():
-    """The files a job ships to the GPU host: every ``.py`` in ``interplab/host`` except ``__init__.py``."""
+    """The files a job ships to the GPU host: every ``nm_*.py`` in ``interplab/host``. A file there without the prefix ships only when a job names it."""
     h = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "host")
-    return sorted(os.path.join(h, f) for f in os.listdir(h) if f.endswith(".py") and f != "__init__.py")
+    return sorted(os.path.join(h, f) for f in os.listdir(h) if f.startswith("nm_") and f.endswith(".py"))
 
 
 def early_dir(session):
@@ -134,7 +135,7 @@ class LambdaBackend:
         sdir = os.path.join(base, "session")
         subprocess.run(gpu_session.launch_command(spec, sdir, files, self.cfg, max_minutes), check=True)
         if self.max_usd is not None:   # the cost-cap controller
-            subprocess.Popen([sys.executable, "-m", "interplab.infra.attach_controller", sdir, "all_done", "--max-usd",
+            subprocess.Popen([sys.executable, "-m", project.current().module("infra.attach_controller"), sdir, "all_done", "--max-usd",
                               str(self.max_usd)], stdout=open(os.path.join(sdir, "controller.log"), "a"),
                              stderr=subprocess.STDOUT, start_new_session=True)
         return LambdaSession(sdir, dict(backend="lambda", dir=sdir))
@@ -207,7 +208,7 @@ class LambdaWaitBackend:
         self.types = list(types) if types else None     # named on a command line (gpu_pool run --gpu-types)
         # The worst case was computed at ``hourly_usd``. A type the provider now quotes above that price is not
         # launched: the launch keeps waiting for a type within the price, and its log says which were skipped.
-        self.max_hourly_usd = float(hourly_usd) if max_hourly_usd is None else max_hourly_usd
+        self.max_hourly_usd = float(hourly_usd) if max_hourly_usd is None and project.current().strict else max_hourly_usd
         self.max_usd = None if max_usd is None else float(max_usd)
 
     def session_info(self, run_id):
@@ -221,12 +222,15 @@ class LambdaWaitBackend:
 
     def launch_types(self, env=None):
         """The instance types this launch may take: the ones named on the command line, else the config's (for a study,
-        its ``hardware.gpu_types``). ``INTERPLAB_LAUNCH_TYPES`` narrows that list to some of its types, without changing
+        its ``hardware.gpu_types``). In a project that is not strict the setting (the profile's ``launch_types_env``) replaces the list, and None means the
+        config's. Otherwise ``INTERPLAB_LAUNCH_TYPES`` narrows that list to some of its types, without changing
         the config the host hashes. It can only take types away: one the design does not name is refused, so a
         variable left over in a shell never rents a machine that nobody costed."""
         env = os.environ if env is None else env
+        asked = env.get(project.current().launch_types_env, "").split()
+        if not project.current().strict:
+            return asked or self.types
         named = list(self.types or self.inner.cfg["host.instance_types"])
-        asked = env.get("INTERPLAB_LAUNCH_TYPES", "").split()
         extra = [t for t in asked if t not in named]
         if extra:
             raise LaunchRefused(f"INTERPLAB_LAUNCH_TYPES names {', '.join(extra)}, which this run does not list (it lists "
@@ -274,7 +278,7 @@ class LambdaWaitBackend:
         subprocess.run(gpu_session.launch_command(spec, sdir, files, i.cfg, max_minutes, types=types,
                                                   wait_capacity=self.wait, runs=runs, fetch=self.FETCH, **cap), check=True)
         max_usd = self.controller_usd(max_minutes, self.launched_hourly_usd(sdir))
-        subprocess.Popen([sys.executable, "-m", "interplab.infra.attach_controller", sdir, "all_done", "--max-usd",
+        subprocess.Popen([sys.executable, "-m", project.current().module("infra.attach_controller"), sdir, "all_done", "--max-usd",
                           f"{max_usd:.2f}"], stdout=open(os.path.join(sdir, "controller.log"), "a"),
                          stderr=subprocess.STDOUT, start_new_session=True)
         return LambdaSession(sdir, self.session_info(run_id))
@@ -284,3 +288,25 @@ class LambdaWaitBackend:
 
     def close(self, session, timeout=3600):
         return self.inner.close(session, timeout)
+
+
+# The pieces a shared host is put together from, by name: this package's answer to the profile's ``host_parts`` entry. A project with its own backends gives
+# its own function with the same names.
+BACK, SESSION, SMOKE = "interplab.infra.backends:", "interplab.infra.gpu_session:", "interplab.smoke.common:"
+PARTS = dict(
+    rented_session=BACK + "LambdaSession",            # (session dir, info): a rented host seen from its record
+    local_session=BACK + "LocalSession",              # (LocalHost, info): the same for a host on this machine
+    close_rented=BACK + "lambda_close",               # (session, timeout) -> receipt, after the termination check
+    warn_unknown_cost=BACK + "warn_unknown_cost",     # (path, why): says loudly that a cost is not known
+    rented_transport=SESSION + "LambdaTransport",     # (session dir, sub=): files of a rented host's job folder
+    key_problems=SESSION + "key_problems",            # (folder, patterns, key variables) -> what holds a key
+    repo_problems=SESSION + "repo_problems",          # (repos, repo_info) -> repos that are not public, pinned and ungated
+    host_repos=SESSION + "host_repos",                # (cfg) -> the repos a host reads
+    repo_info=SESSION + "hf_repo_info",               # (repo, revision, kind) -> its public metadata
+    local_host=SMOKE + "LocalHost",                   # (job folder): processes and files of a host on this machine
+    build_job_dir=SMOKE + "build_job_dir")            # lays out a job folder as a launch does
+
+
+def host_part(name):
+    """The callable of one part, looked up at each call. An unknown name raises."""
+    return project.load(PARTS[name])

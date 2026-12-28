@@ -4,10 +4,10 @@
     python -m interplab.exp smoke       <study.json> [--no-pool-local]  CPU run of the first units, then one unit of each
                                                                     GPU op on pool-local hosts; writes the receipt
     python -m interplab.exp cost        <study.json>                 worst case per part, against the cap
-    python -m interplab.exp run         <study.json> --backend lambda --experimental --allow-launch --wait-capacity 30 [--max-gpus N]
+    python -m interplab.exp run         <study.json> --backend lambda --allow-launch --wait-capacity 30 [--max-gpus N]
                                                                     [--amend "<user's words>"] [--shared-host DIR]
-                                                                    [--hold-on-fail MINUTES] [--keep-warm MINUTES]
-                                                                    [--hf-sync PREFIX] [--keep-local]
+                                                                    [--hold-on-fail MINUTES] [--keep-warm MINUTES | --no-keep-warm]
+                                                                    [--hf-sync PREFIX | --no-hf-sync] [--keep-local]
     python -m interplab.exp hf-sync     <study.json> [--hf-sync PREFIX] [--keep-local]   upload what a run left pending
     python -m interplab.exp hf-sync     <study.json> --evict-now     delete local npz that match verified uploads (frees disk)
     python -m interplab.exp resume      <study.json> --code-dir D    after a hold: re-upload the code, go on
@@ -19,13 +19,13 @@
     python -m interplab.exp report      <study.json>                 RESULTS.md skeleton, "Short answer" first
     python -m interplab.exp explore     <study.json> --name N --fn module:function | --script x.py
     python -m interplab.exp followup    <parent study.json> --id NEW --op '{"name": ..., "op": ..., "args": {...}}'
-    python -m interplab.exp interactive <study.json> --max-usd U --max-minutes M [--backend local|pool-local] ...   (never a paid backend)
+    python -m interplab.exp interactive <study.json> --max-usd U --max-minutes M --backend lambda --allow-launch ...
 
 ``run`` refuses when validation finds an error, when no passing smoke receipt matches the spec hash, or when a locked
 field changed after data exists (except one deadline extension of up to 25% of max_minutes). Backends: ``local``
 (this machine, the tiny model under INTERPLAB_TEST=1), ``pool-local`` (the pool over local ``nm_job.py`` hosts) and
-``lambda`` (paid and experimental: needs --experimental, and the user's approval and the ledger reservation
-pass --allow-launch).
+``lambda`` (paid: only the session holding the user's approval and the ledger reservation passes --allow-launch; a strict project also asks for
+--experimental and a reservation in its ledger).
 """
 from __future__ import annotations
 
@@ -35,13 +35,16 @@ import json
 import os
 import sys
 
+from interplab.common import live_lock, paid, project
 from interplab.common.cliargs import amount
-from interplab.common import live_lock
-from interplab.common import paid
 from interplab.exp import rules as R
 from interplab.exp import warm as Wm
 from interplab.exp.experiment import load_experiment
 from interplab.exp.spec import SpecError, load_spec
+
+
+def cmd_launch(a):
+    return project.current().extra("shared_launch")(a)
 
 
 def _print_problems(problems):
@@ -70,7 +73,8 @@ def cmd_validate(a):
 def cmd_smoke(a):
     exp = load_experiment(a.spec)
     exp.smoke_started()       # before a study's own preparation: a smoke that dies there must not leave an old pass
-    r = exp.smoke(pool_local=not a.no_pool_local, host_pass_skipped=a.no_pool_local)
+    exp.host_pass_skipped = a.no_pool_local      # an attribute: a study's own smoke() need not know it
+    r = exp.smoke(pool_local=not a.no_pool_local)
     print(json.dumps(r, indent=1))
     return 0 if r["passed"] else 1
 
@@ -144,29 +148,46 @@ def _compute(exp, a, raw=None):
                         caller=exp.api_caller(), allow_launch=a.allow_launch, wait_capacity=a.wait_capacity,
                         max_gpus=a.max_gpus, pool_over=getattr(exp, "pool_overrides", None),
                         shared_host=_shared_dir(getattr(a, "shared_host", None)),
-                        experimental=getattr(a, "experimental", False),
+                        experimental=getattr(a, "experimental", False), op_files=exp.op_paths(), local_ops=exp.local_ops(),
                         keep_warm=exp.keep_warm_minutes, warm_attach=getattr(exp, "warm_attach", None),
-                        before_order=getattr(exp, "before_order", None),
-                        op_files=exp.op_paths(), local_ops=exp.local_ops())
+                        before_order=getattr(exp, "before_order", None), extra_files=getattr(exp, "extra_host_files", ()))
 
 
 def hf_sync_cfg(a, spec, env=None, log=print):
-    """The run's HF sync settings, or None. Off by default for every backend. ``--hf-sync PREFIX`` sets the whole
-    prefix and turns it on (eviction of verified npz on); ``--keep-local`` keeps the npz on disk. ``--no-hf-sync`` is
-    the default and does nothing more. With ``--hf-sync`` but no HF_TOKEN: one warning, sync off, the run goes on."""
+    """The run's HF sync settings, or None. Off by default; a project whose profile is not strict has it on for ``--backend lambda``
+    (eviction of verified npz on); ``--hf-sync PREFIX`` sets the prefix and turns it on for any backend; ``--no-hf-sync``
+    turns it off; ``--keep-local`` keeps the npz on disk. Without HF_TOKEN: one warning, sync off, the run goes on."""
     import os
     env = os.environ if env is None else env
+    if project.current().strict:
+        return _asked_hf_sync(a, env, log)
+    if a.no_hf_sync or (a.hf_sync is None and a.backend != "lambda"):
+        return None
+    if not env.get("HF_TOKEN"):
+        log("WARNING: HF_TOKEN is not set, so results are NOT uploaded to HF and stay on this disk (--no-hf-sync "
+            "silences this)")
+        return None
+    return dict(prefix=(a.hf_sync or f"neurons/{spec.id}").strip("/"), every=a.hf_sync_every, evict=not a.keep_local)
+
+
+def _asked_hf_sync(a, env, log):
+    """The same in a strict project: off unless ``--hf-sync PREFIX`` asks for it, and it needs a dataset in settings.json."""
+    from interplab.common import settings
     if a.no_hf_sync or a.hf_sync is None:
         return None
-    from interplab.common import settings
-    missing = [w for w, ok in (("HF_TOKEN", bool(env.get("HF_TOKEN"))),
-                               ("hf_dataset in settings.json", bool(settings.hf_dataset(env)))) if not ok]
+    missing = [w for w, ok in (("HF_TOKEN", bool(env.get("HF_TOKEN"))), ("hf_dataset in settings.json", bool(settings.hf_dataset(env)))) if not ok]
     if missing:
-        log(f"WARNING: --hf-sync was given but {' and '.join(missing)} not set, so results are NOT uploaded and stay "
-            "on this disk")
+        log(f"WARNING: --hf-sync was given but {' and '.join(missing)} not set, so results are NOT uploaded and stay on this disk")
         return None
-    return dict(prefix=a.hf_sync.strip("/"), every=a.hf_sync_every,
-                evict=not a.keep_local)
+    return dict(prefix=a.hf_sync.strip("/"), every=a.hf_sync_every, evict=not a.keep_local)
+
+
+def _default_prefix(sid):
+    """The folder of the private dataset a study's results go to when none was named."""
+    if not project.current().strict:
+        return f"neurons/{sid}"
+    from interplab.common import settings
+    return f"{settings.hf_prefix()}/{sid}"
 
 
 def _warm_attach(exp, a, log=print):
@@ -180,10 +201,45 @@ def _warm_attach(exp, a, log=print):
             f"{row['host_minutes_left']:g} min left); it stays up idle up to {exp.keep_warm_minutes:g} min after this "
             f"study, worst case {Wm.worst_idle_usd(exp.keep_warm_minutes, row['hourly_usd']):.2f} USD idle")
         return host.dir
+    taken = _board_take(exp, a, log)
+    if taken:
+        return taken
     log(f"keep-warm: {why}; starting a new warm host. After a normal end it stays up idle up to "
         f"{exp.keep_warm_minutes:g} min: worst case idle cost {exp.keep_warm_minutes:g} min x {h.worst_hourly_usd:.2f} USD/h "
         f"= {Wm.worst_idle_usd(exp.keep_warm_minutes, h.worst_hourly_usd):.2f} USD "
-        f"(`warm release` closes it sooner)")
+        f"(--no-keep-warm closes it at the end; `warm release` closes it sooner)")
+    return None
+
+
+def _board_take(exp, a, log):
+    """Single session: with the GPU board on, take a fitting offered warm host before starting a new one (``--no-shared-take``
+    opts out). Returns the taken host's dir, or None (launch as today). The study's own ``max_minutes`` and
+    ``max_usd`` cap the taker, counted from the hand-over."""
+    if getattr(exp, "extra_host_files", ()):
+        return None                       # another session's host lacks those files
+    if a.backend != "lambda" or getattr(a, "no_shared_take", False):
+        return None
+    GB = project.current().extra("gpu_board")
+    if GB is None or not GB.enabled():
+        return None
+    if getattr(exp.spec.hardware, "engine_ahead", None):
+        return None                       # another session's host lacks this study's engine environment
+    board = GB.board_or_none()
+    if board is None:
+        return None
+    GH = project.current().extra("gpu_handoff")
+    h = exp.spec.hardware
+    try:
+        got = GH.auto_take(board, files=GH.SH.host_job_files(), cfg=exp.host_config(), step=exp.spec.id,
+                           reserved_usd=float(h.max_minutes / 60.0 * h.worst_hourly_usd), max_minutes=h.max_minutes,
+                           batch_minutes=15.0, workdir=os.path.abspath(exp.raw.root), log=log)
+    except Exception as e:   # noqa: BLE001
+        log(f"gpu board: take failed ({type(e).__name__}: {str(e)[:120]}); launching")
+        return None
+    if got:
+        log(f"launch path: {got['path']} (host {got['dir']}); closes with the idle stop, or `warm release --all`")
+        return got["dir"]
+    log("launch path: launched")
     return None
 
 
@@ -231,11 +287,9 @@ def cmd_hf_sync(a):
     if not os.environ.get("HF_TOKEN"):
         print("HF_TOKEN is not set")
         return 1
-    from interplab.common import settings
     from interplab.exp.hf_sync import HfSync
     exp = load_experiment(a.spec)
-    prefix = (a.hf_sync or f"{settings.hf_prefix()}/{exp.spec.id}").strip("/")     # the folder `run` uploads to
-    sync = HfSync(exp.raw.root, prefix, every=a.hf_sync_every, evict=not a.keep_local).start()
+    sync = HfSync(exp.raw.root, (a.hf_sync or _default_prefix(exp.spec.id)).strip("/"), every=a.hf_sync_every, evict=not a.keep_local).start()
     out = sync.close(timeout=a.wait)
     print(json.dumps(out, indent=1))
     return 0 if not out["pending_units"] else 1
@@ -286,34 +340,39 @@ def real_model_problem(spec, backend, allow=False, env=None):
             "machine. A paid GPU run is --backend lambda.")
 
 
+def _strict_problems(exp, a, paid_host):
+    """What a strict project checks before a run touches the ledger's money or a warm host. Returns the refusal, or None."""
+    lock_problems = exp.missing_lock_problems()
+    if lock_problems:                      # before the ledger or a warm host: nothing is touched
+        _print_problems(lock_problems)
+        return "the study cannot run yet"
+    problem = ledger_problem(exp.spec, "lambda" if paid_host else a.backend, skip=getattr(a, "no_ledger", False)) or \
+        real_model_problem(exp.spec, a.backend, allow=getattr(a, "real_model", False))
+    if not problem and a.backend == "lambda" and not os.environ.get("LAMBDA_CLOUD_API"):   # before the pool, which would retry forever
+        problem = ("LAMBDA_CLOUD_API is not set: renting a GPU needs the provider's API key "
+                   "(python -m interplab.doctor shows what is set up)")
+    return problem
+
+
 def cmd_run(a):
+    if getattr(a, "no_board", False):      # the GPU board is on by default; this run ignores it
+        os.environ[project.current().env("GPU_BOARD")] = "off"
     if a.backend == "lambda" and paid.problem(getattr(a, "experimental", False)):  # first: before any ledger read or network call
         print("refused: " + paid.problem(getattr(a, "experimental", False)))
         return 1
     paid_host = _paid_shared_host(a)       # a shared host that bills by the hour is a paid route on any --backend
-    if paid_host and a.backend != "lambda":
-        if paid.problem(getattr(a, "experimental", False)):    # no flag, or a test run (INTERPLAB_TEST=1)
-            print("refused: " + paid.problem(getattr(a, "experimental", False)))
-            return 1
-        if not a.allow_launch:
-            print("refused: a slot on a paid shared host needs --allow-launch (only the session holding the user's "
-                  "approval and the ledger reservation runs paid work)")
+    if project.current().strict and paid_host and a.backend != "lambda":
+        problem = paid.problem(getattr(a, "experimental", False)) or (None if a.allow_launch else
+            "a slot on a paid shared host needs --allow-launch (only the session holding the user's approval and the ledger reservation runs paid work)")
+        if problem:                        # no flag, or a test run (INTERPLAB_TEST=1)
+            print("refused: " + problem)
             return 1
     exp = load_experiment(a.spec)
-    lock_problems = exp.missing_lock_problems()
-    if lock_problems:                      # before the ledger or a warm host: nothing is touched
-        print("refused: the study cannot run yet")
-        _print_problems(lock_problems)
-        return 1
-    problem = ledger_problem(exp.spec, "lambda" if paid_host else a.backend, skip=getattr(a, "no_ledger", False)) or \
-        real_model_problem(exp.spec, a.backend, allow=getattr(a, "real_model", False))
-    if problem:
-        print("refused: " + problem)
-        return 1
-    if a.backend == "lambda" and not os.environ.get("LAMBDA_CLOUD_API"):   # before the pool, which would retry forever
-        print("refused: LAMBDA_CLOUD_API is not set: renting a GPU needs the provider's API key "
-              "(python -m interplab.doctor shows what is set up)")
-        return 1
+    if project.current().strict:
+        problem = _strict_problems(exp, a, paid_host)
+        if problem:
+            print("refused: " + problem)
+            return 1
     exp.hold_on_fail_minutes = max(float(a.hold_on_fail), 0.0)
     gpus = a.max_gpus if a.max_gpus is not None else exp.spec.hardware.max_gpus
     exp.keep_warm_minutes = Wm.resolve_keep_warm(a.backend, exp.spec.kind, gpus, a.keep_warm, a.no_keep_warm,
@@ -346,7 +405,7 @@ def cmd_run(a):
         raise
     print(json.dumps(out, indent=1, default=str))
     _print_warm_line(exp, (out.get("summary") or {}).get("warm"))
-    if a.backend == "lambda" or paid_host:
+    if project.current().strict and (a.backend == "lambda" or paid_host):
         print(f"ledger: once every GPU of this run is closed (a warm host too: `warm release --all`), settle the "
               f"reservation with the real cost: python -m interplab.ledger settle --step {exp.spec.id} --usd <USD> "
               f"--receipt {os.path.join(exp.record.folder, 'receipts', 'costs.jsonl')}")
@@ -383,7 +442,7 @@ def cmd_reopen(a):
         _print_problems(e.problems)
         return 1
     print(f"{len(bad)} errored unit(s) reopened" + (f" (wave {a.wave})" if a.wave is not None else "")
-          + ("; now `python -m interplab.exp run SPEC ...`" if bad else ": nothing to do"))
+          + (f"; now `python -m {project.current().package}.exp run SPEC ...`" if bad else ": nothing to do"))
     return 0
 
 
@@ -479,21 +538,22 @@ INTERACTIVE_PAID_REFUSAL = ("interactive mode skips the rules, the smoke test an
 
 def cmd_interactive(a):
     from interplab.exp.explore import Interactive, read_units_stream
-    if a.backend == "lambda":       # first: before any ledger read or network call
+    strict = project.current().strict
+    if strict and a.backend == "lambda":       # first: before any ledger read or network call
         print("refused: " + INTERACTIVE_PAID_REFUSAL)
         return 1
     exp = load_experiment(a.spec)
-    if not (a.max_usd > 0 and a.max_minutes > 0 and a.max_usd < float("inf") and a.max_minutes < float("inf")):
+    if strict and not (a.max_usd > 0 and a.max_minutes > 0):
         print("refused: --max-usd and --max-minutes must be numbers above 0 (they are the session's own caps)")
         return 1
-    problem = real_model_problem(exp.spec, a.backend, allow=getattr(a, "real_model", False))
+    problem = real_model_problem(exp.spec, a.backend, allow=getattr(a, "real_model", False)) if strict else None
     if problem:
         print("refused: " + problem)
         return 1
     over = dict(max_usd=a.max_usd, max_minutes=a.max_minutes)
     from interplab.exp.compute import make_compute
     comp = make_compute(exp.spec, a.backend, exp.raw, cfg=_cfg(exp), caller=exp.api_caller(),
-                        allow_launch=False, wait_capacity=0.0, max_gpus=1, pool_over=over,
+                        allow_launch=a.allow_launch, wait_capacity=a.wait_capacity, max_gpus=1, pool_over=over,
                         op_files=exp.op_paths(), local_ops=exp.local_ops())
     print("send one JSON line per unit: {\"op\": ..., \"args\": {...}}; end with EOF", file=sys.stderr)
     with Interactive(exp.raw.root, comp, a.max_usd, a.max_minutes) as it:
@@ -503,33 +563,50 @@ def cmd_interactive(a):
     return 0
 
 
+def _chain_parser(sub, whole):
+    """Strict projects only: `chain` rests on their checks."""
+    ch = sub.add_parser("chain", **whole,
+                        help="run several studies in a row, each only if the one before met its bar")
+    ch.add_argument("specs", nargs="+", metavar="SPEC", help="study.json files, in the order they run")
+    ch.add_argument("--backend", choices=["local", "pool-local", "lambda"], default="local")
+    paid.add_flag(ch)
+    ch.add_argument("--allow-launch", action="store_true",
+                    help="required for --backend lambda: the user approved this spend in this session")
+    ch.add_argument("--wait-capacity", type=amount, default=0.0)
+    ch.add_argument("--max-gpus", type=int, default=None, help="as for `run`")
+    ch.add_argument("--real-model", action="store_true", help="as for `run`")
+    ch.add_argument("--no-ledger", action="store_true", help="as for `run`")
+    ch.add_argument("--no-hf-sync", action="store_true", help="as for `run`")
+    ch.add_argument("--keep-local", action="store_true", help="as for `run`")
+    ch.add_argument("--keep-warm", type=amount, default=None, metavar="MINUTES",
+                    help="keep each link's GPU idle up to MINUTES so the next link attaches to it (off unless given)")
+    ch.add_argument("--keep-going", action="store_true",
+                    help="go on after a bar that is not met or not decided (never after a cancelled run, a refusal or an error)")
+    ch.add_argument("--leave-warm", action="store_true",
+                    help="do not close the warm GPU at the end (then close it yourself: warm release --all)")
+
+
 def main(argv=None):
-    # allow_abbrev=False everywhere: a cut-short option such as `--back lambda` is an error, never a quiet match
-    ap = argparse.ArgumentParser(prog="python -m interplab.exp", description=__doc__, allow_abbrev=False,
+    strict = project.current().strict
+    whole = dict(allow_abbrev=not strict)        # strict: a cut-short option such as `--back lambda` is an error, never a quiet match
+    ap = argparse.ArgumentParser(prog=f"python -m {project.current().package}.exp", description=__doc__.replace("interplab.exp", project.current().package + ".exp"), **whole,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("validate", "smoke", "cost", "run", "watch", "analyze", "report", "explore", "followup",
                  "interactive", "resume", "release", "hf-sync", "reopen", "clear-test"):
-        p = sub.add_parser(name, allow_abbrev=False)
+        p = sub.add_parser(name, **whole)
         p.add_argument("spec")
         if name in ("run", "interactive"):
-            p.add_argument("--backend", choices=["local", "pool-local", "lambda"], default="local",
-                           help="lambda is paid and experimental: it also needs --experimental (read docs/LIMITS.md)"
-                                if name == "run" else "local or pool-local; lambda (paid) is refused here")
-        if name == "run":
-            paid.add_flag(p)
-            p.add_argument("--allow-launch", action="store_true",
-                           help="required for --backend lambda: the user approved this spend in this session")
-        if name in ("run", "interactive"):
-            p.add_argument("--real-model", action="store_true",
-                           help="for --backend local or pool-local without INTERPLAB_TEST=1: download the study's real "
-                                "model to this machine and run it here")
-        if name == "run":
-            p.add_argument("--no-ledger", action="store_true",
-                           help="skip the ledger check of a paid run (only when the user keeps the budget elsewhere)")
+            p.add_argument("--backend", choices=["local", "pool-local", "lambda"], default="local")
+            p.add_argument("--allow-launch", action="store_true")
             p.add_argument("--wait-capacity", type=amount, default=0.0)
-            p.add_argument("--max-gpus", type=int, default=None,
-                           help="GPUs to run at once, at most the user's limit (max_gpu_instances); default: the spec's")
+            p.add_argument("--max-gpus", type=int, default=None, help="GPUs to run at once, at most the user's limit (default: the spec's)")
+            if strict:
+                if name == "run":
+                    paid.add_flag(p)
+                p.add_argument("--real-model", action="store_true",
+                               help="for --backend local or pool-local without INTERPLAB_TEST=1: download the study's real model to this machine and run it here")
+                p.add_argument("--no-ledger", action="store_true", help="skip the ledger check of a paid run (only when the user keeps the budget elsewhere)")
         if name == "reopen":
             p.add_argument("--wave", type=int, default=None, metavar="K", help="only wave K (0-based); default every wave")
         if name == "run":
@@ -546,18 +623,22 @@ def main(argv=None):
         if name in ("run", "hf-sync"):
             p.add_argument("--hf-sync", default=None, metavar="PREFIX",
                            help="upload finished unit results to the private HF dataset under PREFIX as they land "
-                                "(off unless given)")
+                                "(default off; on for --backend lambda in a project whose profile is not strict)")
             p.add_argument("--hf-sync-every", type=int, default=20, metavar="N", help="also after every N finished units")
             p.add_argument("--keep-local", action="store_true",
                            help="do not delete local npz files after a verified upload (default: evict them)")
         if name == "run":
-            p.add_argument("--no-hf-sync", action="store_true", help="no HF upload (already the default; kept so old command lines work)")
+            p.add_argument("--no-hf-sync", action="store_true", help="no HF upload (default off for local backends)")
+            p.add_argument("--no-shared-take", action="store_true",
+                           help="do not take another session's offered warm GPU: always launch")
+            p.add_argument("--no-board", action="store_true",
+                           help="turn the GPU board off for this run: no launch claim, no warm-host offer")
             g = p.add_mutually_exclusive_group()
             g.add_argument("--keep-warm", type=amount, default=None, metavar="MINUTES",
                            help="after a normal end (or the study's own stop rule) keep the GPU host idle up to MINUTES; "
-                                "a later `run` attaches only if it also passes --keep-warm. Off unless given (needs --max-gpus 1)")
+                                "the next `run` attaches by itself. Default 0; 30 for --backend lambda with one GPU in a project whose profile is not strict")
             g.add_argument("--no-keep-warm", action="store_true",
-                           help="close the GPU host at the end (already the default; kept so old command lines work)")
+                           help="close the GPU host at the end")
         if name in ("analyze", "report", "explore", "run"):
             p.add_argument("--capture-mb", type=amount, default=None, metavar="MB",
                            help="bound on evicted captures fetched back from HF while reading (default 512)")
@@ -580,40 +661,30 @@ def main(argv=None):
             p.add_argument("--id", required=True)
             p.add_argument("--op", required=True, help="the added op as JSON")
         if name == "interactive":
-            # kept so old command lines parse; each does nothing (interactive mode never starts a paid run)
-            p.add_argument("--no-ledger", action="store_true", help="kept so old command lines parse; does nothing")
-            p.add_argument("--allow-launch", action="store_true", help="kept so old command lines parse; does nothing")
-            p.add_argument("--wait-capacity", type=amount, default=0.0, help="kept so old command lines parse; does nothing")
-            p.add_argument("--max-gpus", type=int, default=None, help="kept so old command lines parse; does nothing")
             p.add_argument("--max-usd", type=amount, required=True)
             p.add_argument("--max-minutes", type=amount, required=True)
-    ch = sub.add_parser("chain", allow_abbrev=False,
-                        help="run several studies in a row, each only if the one before met its bar")
-    ch.add_argument("specs", nargs="+", metavar="SPEC", help="study.json files, in the order they run")
-    ch.add_argument("--backend", choices=["local", "pool-local", "lambda"], default="local")
-    paid.add_flag(ch)
-    ch.add_argument("--allow-launch", action="store_true",
-                    help="required for --backend lambda: the user approved this spend in this session")
-    ch.add_argument("--wait-capacity", type=amount, default=0.0)
-    ch.add_argument("--max-gpus", type=int, default=None, help="as for `run`")
-    ch.add_argument("--real-model", action="store_true", help="as for `run`")
-    ch.add_argument("--no-ledger", action="store_true", help="as for `run`")
-    ch.add_argument("--no-hf-sync", action="store_true", help="as for `run`")
-    ch.add_argument("--keep-local", action="store_true", help="as for `run`")
-    ch.add_argument("--keep-warm", type=amount, default=None, metavar="MINUTES",
-                    help="keep each link's GPU idle up to MINUTES so the next link attaches to it (off unless given)")
-    ch.add_argument("--keep-going", action="store_true",
-                    help="go on after a bar that is not met or not decided (never after a cancelled run, a refusal or an error)")
-    ch.add_argument("--leave-warm", action="store_true",
-                    help="do not close the warm GPU at the end (then close it yourself: warm release --all)")
-    w = sub.add_parser("warm", allow_abbrev=False, help="live warm GPU hosts: status, release")
+    if strict:
+        _chain_parser(sub, whole)
+    w = sub.add_parser("warm", **whole, help="live warm GPU hosts: status, release")
     ws = w.add_subparsers(dest="warm_cmd", required=True)
-    st = ws.add_parser("status", allow_abbrev=False)
+    st = ws.add_parser("status", **whole)
     st.add_argument("--json", action="store_true")
-    rl = ws.add_parser("release", allow_abbrev=False)
+    rl = ws.add_parser("release", **whole)
     rl.add_argument("--all", action="store_true", help="close every warm host in the registry")
     rl.add_argument("target", nargs="?", default=None, metavar="SPEC", help="a study.json whose run left a warm host")
+    if project.current().extra("shared_launch"):       # a project part; the package on its own has no such launcher
+        la = sub.add_parser("launch", help="the project's launcher for a shared one-GPU run")
+        la.add_argument("study", help="study id or study.json")
+        what = la.add_mutually_exclusive_group(required=True)
+        for flag, text in (("--spec", "print the price and write study.json"), ("--arm", "lock the reviewed spec, write pins.json, print the ledger line"),
+                           ("--test", "run the tests with the case data and record the commit"), ("--check", "print every pre-check; launches nothing"),
+                           ("--allow-launch", "the paid run, once")):
+            what.add_argument(flag, action="store_true", help=text)
+        what.add_argument("--review", choices=["GO"], help="a session other than the one that armed it says the study may launch")
+        la.add_argument("--run-id", default="")
+        la.add_argument("--alongside", default="", help="live instance ids that may stay up beside this run, comma separated")
+        la.add_argument("--shared-host", default=None, metavar="DIR", help="run in a row with others on one GPU (a queue of studies passes this)")
     a = ap.parse_args(argv)
     if getattr(a, "capture_mb", None) is not None:
-        os.environ["INTERPLAB_EXP_CAPTURE_MB"] = str(a.capture_mb)
+        os.environ[project.current().env("EXP_CAPTURE_MB")] = str(a.capture_mb)
     return globals()[f"cmd_{a.cmd.replace('-', '_')}"](a)

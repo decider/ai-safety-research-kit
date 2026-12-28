@@ -575,6 +575,29 @@ def test_queue_claim_respects_batch_size_and_time_left(tmp_path):
     assert q.counts() == dict(pending=0, claimed=6, done=0, failed=0)
 
 
+def test_adding_units_never_empties_the_maps_workers_read_without_the_lock(tmp_path):
+    """A resumed run submits again, ``add_units`` reloads the queue, and a worker claiming at that moment
+    read ``units``/``minutes`` while they were empty (``KeyError: 'w000_u0000'``). Look at them mid-reload."""
+    seen = []
+
+    def est(row):
+        seen.extend((uid in q.units, uid in q.minutes, uid in q.st) for uid in known)
+        return 1.0
+
+    def add(name, *ids):
+        path = tmp_path / name
+        path.write_text("".join(json.dumps(dict(unit_id=i)) + "\n" for i in ids))
+        return q.load(str(path))
+
+    known = []
+    q = GP.UnitQueue(str(tmp_path / "work"), est)
+    assert add("one.jsonl", "a", "b") == 2
+    known = ["a", "b"]
+    assert add("two.jsonl", "a", "b", "c") == 1
+    assert seen and all(all(s) for s in seen)
+    assert q.order == ["a", "b", "c"] and set(q.units) == set(q.minutes) == set(q.st) == {"a", "b", "c"}
+
+
 def test_queue_release_counts_tries_and_losses_separately(tmp_path):
     q = GP.UnitQueue(str(tmp_path), lambda row: 1.0)
     write_units(tmp_path / "u.jsonl", 3)

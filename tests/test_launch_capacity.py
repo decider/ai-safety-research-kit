@@ -474,7 +474,8 @@ def test_the_session_launch_itself_needs_the_approval_flag_and_named_types(monke
     with pytest.raises(SystemExit, match="--allow-launch"):                     # the command line too
         ls.main()
     import inspect
-    assert '"launch", "--allow-launch"' in inspect.getsource(launch.start)      # the core launcher passes the flag on
+    from interplab.common import paid
+    assert "\"launch\", *paid.checked_flags()" in inspect.getsource(launch.start) and paid.checked_flags() == ["--allow-launch", "--experimental"]      # the core launcher passes the flag on
 
 
 def test_prebuilt_user_data_matches_a_fresh_boot_script(tmp_path):
@@ -486,7 +487,7 @@ def test_prebuilt_user_data_matches_a_fresh_boot_script(tmp_path):
                                              env={"INTERPLAB_DEADLINE_UNIX": round(T0, 1)}, blob=L.blob)
     import base64
     import tarfile
-    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(L.blob)), mode="r:gz") as tar:
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(L.blob)), mode="r:xz") as tar:
         assert tar.getnames() == ["runner.py"]
     assert "INTERPLAB_DEADLINE_UNIX=1800000000.0" in L.user_data(T0)
 
@@ -716,7 +717,7 @@ def test_the_command_line_has_no_default_instance_type(monkeypatch, tmp_path, ca
     with pytest.raises(SystemExit) as e:
         launch.main()
     assert e.value.code == 2 and "--types" in capsys.readouterr().err
-    assert not hasattr(launch, "DEFAULT_TYPES")
+    assert launch.DEFAULT_TYPES is None
 
 
 def test_start_with_allow_launch_runs_the_launch(monkeypatch, tmp_path, clock):

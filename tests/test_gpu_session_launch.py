@@ -52,7 +52,7 @@ def test_side_fetcher_acks_only_nm_files_an_index_vouches_for(tmp_path):
     (out / "capture_0001.npz").write_bytes(b"array")
     acked = launch.nm_verified(str(out), set(os.listdir(out)))
     assert not {"act_0001.npz", "capture_0001.npz"} & set(acked)
-    assert not hasattr(launch, "ACK") and launch.FETCH == [] and launch.SETUP == "true"
+    assert launch.ACK == () and launch.FETCH == [] and launch.SETUP == "true"
 
 
 class FakeJupyter:

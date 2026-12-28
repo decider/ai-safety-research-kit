@@ -347,3 +347,20 @@ def test_make_backend_builds_each_kind_without_launching(tmp_path):
     loc = GT.make_backend("local", c, str(tmp_path / "x"), hourly_usd=3.29, python="py")
     assert isinstance(loc, backends.LocalBackend) and loc.hourly_usd == 3.29 and loc.python == "py"
     assert GT.make_backend("local", c, str(tmp_path / "y")).hourly_usd == 1.0
+
+
+def test_gateway_error_names_only_proxy_hiccups_and_net_retry_backs_off():
+    import urllib.error
+    http = lambda c: urllib.error.HTTPError("u", c, "m", {}, None)    # noqa: E731
+    assert all(GT.gateway_error(http(c)) for c in (502, 503, 504))
+    assert not any(GT.gateway_error(http(c)) for c in (400, 401, 403, 404, 500))
+    assert GT.gateway_error(ConnectionResetError()) and GT.gateway_error(urllib.error.URLError(ConnectionResetError()))
+    assert not GT.gateway_error(urllib.error.URLError("dns")) and not GT.gateway_error(ValueError())
+    waits = []
+    with pytest.raises(OSError):
+        GT.net_retry(lambda: (_ for _ in ()).throw(OSError("x")), tries=4, wait_s=2, backoff=3, sleep=waits.append, log=quiet)
+    assert waits == [2, 6, 18]
+    waits.clear()
+    with pytest.raises(OSError):
+        GT.net_retry(lambda: (_ for _ in ()).throw(OSError("x")), tries=3, wait_s=5, sleep=waits.append, log=quiet)
+    assert waits == [5, 5]                       # default backoff 1.0 keeps the old fixed wait

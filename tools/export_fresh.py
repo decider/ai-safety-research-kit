@@ -225,7 +225,16 @@ def check_repository(repo: Path, expected: list[str]) -> str:
     return run_git(["rev-parse", "HEAD"], cwd=repo).strip()
 
 
-def export(source: Path, ref: str, out: Path, subdir: str = "research-kit"):
+def leave_out(stage: Path, paths) -> None:
+    """Delete the named files or folders from the export. A name that is not there is refused, so a stale list cannot pass."""
+    for rel in paths:
+        target = (stage / rel).resolve()
+        if stage.resolve() not in target.parents or not target.exists():
+            raise Refusal(f"--leave-out {rel}: no such file or folder in the export")
+        shutil.rmtree(target) if target.is_dir() else target.unlink()
+
+
+def export(source: Path, ref: str, out: Path, subdir: str = "research-kit", without=()):
     """Do the whole export. Returns a dict of facts. Raises ``Refusal`` and leaves nothing at ``out``."""
     source, out = source.resolve(), out.resolve()
     top = Path(run_git(["rev-parse", "--show-toplevel"], cwd=source).strip()).resolve()
@@ -236,6 +245,7 @@ def export(source: Path, ref: str, out: Path, subdir: str = "research-kit"):
     stage = Path(tempfile.mkdtemp(prefix="export_fresh_"))
     try:
         extract(source, ref, subdir, stage)
+        leave_out(stage, without)
         hits, read, skipped = scan(stage)
         if hits:
             raise Refusal("the private-detail scan found:\n" + "\n".join(f"  {r} {p}:{n}" for r, p, n in hits)
@@ -265,9 +275,11 @@ def main(argv=None) -> int:
     ap.add_argument("--ref", default="HEAD", help="commit, branch or tag to export (default HEAD)")
     ap.add_argument("--out", required=True, type=Path, help="a new or empty folder for the fresh repository")
     ap.add_argument("--subdir", default="research-kit", help="the kit folder inside the source (default research-kit)")
+    ap.add_argument("--leave-out", action="append", default=[], metavar="PATH",
+                    help="a file or folder of the kit to leave out of this export (repeat for more)")
     args = ap.parse_args(argv)
     try:
-        r = export(args.source, args.ref, args.out, args.subdir)
+        r = export(args.source, args.ref, args.out, args.subdir, args.leave_out)
     except Refusal as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 1

@@ -368,3 +368,62 @@ def test_verify_closed_never_raises(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ls, 'api', api)
     assert not ls.Session(s.state).verify_closed('check')
     assert 'verify error RuntimeError listing broke' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("code", [400, 403, 409, 422, 429])
+def test_single_request_mode_stops_on_rejection(tmp_path, monkeypatch, code):
+    monkeypatch.setenv("INTERPLAB_SINGLE_LAUNCH_POST", "1")
+    posts = []
+
+    def api(method, path, body):
+        posts.append(method)
+        raise urllib.error.HTTPError("x", code, "rejected", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(ls, "api", api)
+    obj = launcher(tmp_path)
+    with pytest.raises(RuntimeError, match="single launch request refused"):
+        obj.try_launch(listing())
+    assert posts == ["POST"]
+    assert not obj.s.r["launch_pending"] and not obj.s.r["billing_unknown"]
+
+
+FULL = "instance-operations/launch/insufficient-capacity"
+
+
+@pytest.mark.parametrize("once", [True, False])
+@pytest.mark.parametrize("body,said", [
+    (dict(error=dict(code=FULL, message="PRIVATE words", suggestion="PRIVATE hint")), FULL),
+    (dict(error=dict(code="global/quota-exceeded", message="PRIVATE")), "global/quota-exceeded"),
+    (dict(error=dict(code="PRIVATE/new-code", message="PRIVATE")), "other"),
+    (dict(error=dict(code=FULL + " PRIVATE")), "other"),
+    (dict(error=dict(code=["PRIVATE"])), "other"),
+    (dict(error="PRIVATE"), "other"), (["PRIVATE"], "other"), (b"<html>PRIVATE</html>", "other"), (b"\xff\xfe", "other"), (b"", "other"),
+    (OSError("PRIVATE: connection lost"), "other")])
+def test_a_refusal_logs_the_known_code_and_nothing_else_of_the_reply(tmp_path, monkeypatch, once, body, said):
+    if once:
+        monkeypatch.setenv("INTERPLAB_SINGLE_LAUNCH_POST", "1")
+    saved, posts, lines = [], [], []
+
+    class Reply(io.BytesIO):
+        def read(self, *a):
+            saved.append(json.loads((tmp_path / "state" / "receipt.json").read_text()))
+            if isinstance(body, Exception):
+                raise body
+            return super().read(*a)
+
+    def api(method, path, sent):
+        posts.append(method)
+        raw = body if isinstance(body, bytes) else b"" if isinstance(body, Exception) else json.dumps(body).encode()
+        raise urllib.error.HTTPError("x", 400, "PRIVATE reason", {"X-Request": "PRIVATE header"}, Reply(raw))
+
+    monkeypatch.setattr(ls, "api", api)
+    obj = launcher(tmp_path)
+    obj.log = lambda *a: lines.append(" ".join(map(str, a)))
+    if once:
+        with pytest.raises(RuntimeError, match=r"^single launch request refused \(HTTP 400\)$"):
+            obj.try_launch(listing())
+    else:
+        assert obj.try_launch(listing()) is False
+    assert len(posts) == (1 if once else 2)                                    # as before: one request in single mode, else each candidate once
+    assert lines.count("launch refused; provider code: " + said) == len(posts) and "PRIVATE" not in "\n".join(lines)
+    assert all(not r["launch_pending"] and not r["billing_unknown"] for r in saved)          # the receipt is closed before the reply is read

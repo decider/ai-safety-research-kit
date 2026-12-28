@@ -11,6 +11,7 @@ and detaches without closing it. The host side is ``interplab/host/nm_shared.py`
   python -m interplab.infra.shared_host receipt  --dir runs/shared_h1     # per-study shares plus the shared idle line
   python -m interplab.infra.shared_host reattach --dir runs/shared_h1     # after a container restart: helpers again
   python -m interplab.infra.shared_host stop     --dir runs/shared_h1 [--now] [--wait]
+  python -m interplab.infra.shared_host wait-ready --dir runs/shared_h1 --timeout 25   # blocks until serving
 
 A study joins with ``--shared-host runs/shared_h1`` (``python -m interplab.exp run`` takes it too). It attaches instead of launching and detaches at the end; the default (no flag) is unchanged: one study per
 host, closed at the end.
@@ -18,9 +19,9 @@ host, closed at the end.
 What it guarantees:
 
 - **Launch once, checked.** ``start`` refuses unless ``--max-minutes`` x ``--hourly-usd`` fits ``--reserved-usd`` (the
-  ledger reservation), and a Lambda launch needs ``--allow-launch`` and ``--wait-capacity`` (AGENTS.md). It launches
+  ledger reservation), and a Lambda launch needs ``--allow-launch`` and ``--wait-capacity``. It launches
   through ``gpu_transport.HostSession`` (recorded before launch, the instance-limit check, re-attach) and
-  ``LambdaWaitBackend`` (pre-launch key and repo checks, ``launch.py --wait-capacity``, the watchdog at the host's hard
+  the profile's ``lambda_backend`` (pre-launch key and repo checks, ``launch.py --wait-capacity``, the watchdog at the host's hard
   deadline, the cost-cap controller at the reservation). No credential goes to the host.
 - **Attach, checked.** A study attaches only when its host files and package pins equal the host's, its config holds
   no key and its model repo is public, pinned and ungated. Its slot gets its own minutes: its ``--max-minutes``, cut to
@@ -30,7 +31,7 @@ What it guarantees:
   in units of 0.0001 USD, so the shares and the idle line add up to the host's total exactly.
 - **Safety.** A failing study ends only its own slot; the host stops itself after ``--idle-minutes`` (default 15) with
   nothing running or queued, and at its deadline margin; close and termination checks stay as they are
-  (``lambda_session.verify_closed``, ``backends.lambda_close``); after a container restart a study re-attaches from its
+  (``lambda_session.verify_closed``, the profile's ``close_rented`` part); after a container restart a study re-attaches from its
   own state file and ``reattach`` restarts the host's controller, watchdog and side fetcher.
 """
 import argparse
@@ -44,20 +45,26 @@ import subprocess
 import sys
 import time
 
+from interplab.common import project
 from interplab.common import io as cio
 from interplab.common import paid
-from interplab.infra.backends import LambdaWaitBackend
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(os.path.dirname(HERE))
-PROGRESS_PY = os.path.join(ROOT, "interplab", "common", "progress.py")
+ROOT = project.current().root()      # child processes start here: `python -m <project>...` must find the project
+PROGRESS_PY = os.path.join(os.path.dirname(HERE), "common", "progress.py")
 SHARED_RUNS = ("python nm_shared.py serve", "python runner.py finish")
 SHARED_FETCH = ("shared_progress.json", "shared_events.jsonl", "queue_*.json", "accepted_*.json", "slotstart_*.json",
                 "slotdone_*.json")
 PIN_KEYS = ("pins.host_packages", "pins.torch", "pins.transformers")
-STOPPED_PHASES = ("shared_stopped", "shared_error", "all_done")
+STOPPED_PHASES = ("shared_stopped", "shared_error", "all_done", "boot_failed")          # boot_failed: lambda_session.BOOT_FAILED
+SERVING_PHASES = ("shared_serving",)    # the host's supervisor accepts studies (Jupyter being up is not enough)
 DEFAULT_IDLE_MINUTES = 15.0
 UNIT = 10000   # receipts in 0.0001 USD units, so shares and idle add up exactly
+
+
+def part(name):
+    """One piece of the project's backends (the profile's ``host_parts``)."""
+    return project.current().hook("host_parts")(name)
 
 
 def units(usd):
@@ -87,8 +94,8 @@ def host_settings(**over):
 
 
 # ------------------------------------------------------------------------------------------------------ host backends
-class SharedLambdaBackend(LambdaWaitBackend):
-    """``LambdaWaitBackend`` running nm_shared.py instead of nm_job.py, with shared.json in the job and the cost-cap
+class SharedLambdaBackend(project.current().hook("lambda_backend")):
+    """The profile's ``lambda_backend`` running nm_shared.py instead of nm_job.py, with shared.json in the job and the cost-cap
     controller set to the ledger reservation."""
     RUNS = SHARED_RUNS
     FETCH = SHARED_FETCH
@@ -108,9 +115,7 @@ class SharedLambdaBackend(LambdaWaitBackend):
 
 
 def _local_backend_class():
-    from interplab.infra import backends
-
-    class SharedLocalBackend(backends.LocalBackend):
+    class SharedLocalBackend(project.current().hook("local_backend")):
         """An emulated shared host for INTERPLAB_TEST=1 runs and tests: nm_shared.py serve in a local job dir."""
 
         def __init__(self, cfg, files, root, python=None, hourly_usd=None, env=None, settings=None):
@@ -118,15 +123,14 @@ def _local_backend_class():
             self.settings = dict(settings or host_settings())
 
         def open(self, run_id, max_minutes):
-            from interplab.smoke import common
             job = os.path.join(self.root_for(run_id), "job")
-            common.build_job_dir(job, self.cfg, run_id, files=self.files,
-                                 job_extra=dict(max_minutes=max_minutes, deadline_unix=time.time() + max_minutes * 60))
+            part("build_job_dir")(job, self.cfg, run_id, files=self.files,
+                                  job_extra=dict(max_minutes=max_minutes, deadline_unix=time.time() + max_minutes * 60))
             cio.write_json(os.path.join(job, "shared.json"), self.settings)
-            host = common.LocalHost(job)
+            host = part("local_host")(job)
             host.mark_uploaded(os.listdir(job))
             host.start(python=self.python, env=self.env, script="nm_shared.py")
-            return backends.LocalSession(host, dict(backend="local", job=job, pid=host.pid, started=time.time()))
+            return part("local_session")(host, dict(backend="local", job=job, pid=host.pid, started=time.time()))
     return SharedLocalBackend
 
 
@@ -180,15 +184,13 @@ class SharedHost:
         return st.get("status") == "open" and bool(st.get("info"))
 
     def base_session(self):
-        """The host's session (backends.LambdaSession or LocalSession) from its record, or None."""
+        """The host's session (rented or local) from its record, or None."""
         info = self.info()
         if not info:
             return None
-        from interplab.infra import backends
         if info.get("backend") == "lambda":
-            return backends.LambdaSession(info["dir"], info)
-        from interplab.smoke import common
-        return backends.LocalSession(common.LocalHost(info["job"]), info)
+            return part("rented_session")(info["dir"], info)
+        return part("local_session")(part("local_host")(info["job"]), info)
 
     def alive(self):
         s = self.base_session()
@@ -234,17 +236,14 @@ class SharedHost:
         info = self.info()
         sub = f"slots/{slot}"
         if info.get("backend") == "lambda":
-            from interplab.infra import gpu_session
-            return gpu_session.LambdaTransport(info["dir"], sub=sub)
-        from interplab.smoke import common
-        return common.LocalHost(os.path.join(info["job"], sub))
+            return part("rented_transport")(info["dir"], sub=sub)
+        return part("local_host")(os.path.join(info["job"], sub))
 
     def handshake(self):
         """The base dir's handshake (new files only), shared by every process here: use it under ``lock()``."""
-        from interplab.infra import gpu_session
         st = self.state()
-        return gpu_session.Handshake(self.transport(), os.path.join(self.dir, f"hs_{st['run_id']}"),
-                                     float(st.get("chunk_mb") or 16))
+        return project.current().hook("handshake")(self.transport(), os.path.join(self.dir, f"hs_{st['run_id']}"),
+                                                 float(st.get("chunk_mb") or 16))
 
     def phase(self):
         """The host's status.json phase (shared_serving while it accepts studies), or None when unreadable."""
@@ -258,6 +257,66 @@ class SharedHost:
         """True once the host's supervisor has stopped (the instance may live a minute longer until the controller
         sees all_done and terminates it): no new study can start there."""
         return self.phase() in STOPPED_PHASES
+
+    def diagnose(self):
+        """Why a host may be slow to serve: the supervisor phase, the start of status.json and the log-like files in the
+        base dir with sizes. The side fetcher writes nothing during setup (it only copies result shards), so an empty
+        fetch.log is normal there; this is where setup shows."""
+        out = dict(phase=self.phase())
+        try:
+            t = self.transport()
+            out["status"] = t.jget("status.json")[:400] if t is not None else None
+            out["files"] = [n for n in self.base_names() if n.endswith((".log", ".txt")) or "setup" in n or "status" in n][:20]
+        except Exception as e:   # noqa: BLE001 - a diagnosis must never raise
+            out["error"] = repr(e)[:160]
+        return out
+
+    def wait_ready(self, timeout_minutes=25.0, poll_s=10.0, clock=time.time):
+        """Block until the host's supervisor is serving (``status.json`` phase ``shared_serving``), not merely until
+        Jupyter answers: a booted host can sit in setup (package install, model prefetch) for many minutes. Raises
+        ``HostStopped`` when the supervisor has stopped, ``RuntimeError`` when the host is not open or alive, and
+        ``TimeoutError`` (naming the last phase) after ``timeout_minutes``."""
+        t0, said, phase = clock(), 0.0, None
+        while True:
+            st = self.state()
+            if st.get("status") != "open" or not self.alive():
+                raise RuntimeError(f"the shared host in {self.dir} is not open and alive (status {st.get('status')})")
+            phase = self.phase()
+            if phase in SERVING_PHASES:
+                self.log(f"the shared host is serving (waited {(clock() - t0) / 60:.1f} min)")
+                return dict(phase=phase, waited_minutes=round((clock() - t0) / 60, 2))
+            if phase in STOPPED_PHASES:
+                raise HostStopped(f"the shared host in {self.dir} has stopped ({phase})")
+            if clock() - t0 >= float(timeout_minutes) * 60:
+                raise TimeoutError(f"the shared host in {self.dir} is not serving after {timeout_minutes:g} min "
+                                   f"(phase {phase!r}; {json.dumps(self.diagnose(), default=str)[:600]}); abort it with "
+                                   "`shared_host stop --now`")
+            if clock() - said >= 60:
+                self.log(f"waiting for the shared host to serve (phase {phase!r}, {(clock() - t0) / 60:.1f} min)"
+                         + (f" {json.dumps(self.diagnose(), default=str)[:300]}" if clock() - t0 >= 300 else ""))
+                said = clock()
+            self.sleep(poll_s)
+
+    def abort(self, why, timeout=600):
+        """End a host that is not serving: a stop file is read only by a serving supervisor, so a host stuck in setup
+        would never see it. Terminates the instance (Lambda: ``lambda_session`` terminate and verify; emulated: kill),
+        then records the close and the receipt."""
+        s = self.base_session()
+        st = self.state()
+        if s is None or st.get("status") != "open":
+            return st.get("receipt")
+        self.log(f"aborting the shared host: {why}")
+        self.end_instance(why)
+        return self.close(timeout=timeout)
+
+    def end_instance(self, why):
+        """End the instance itself, asking nothing of the host (it may be frozen). ``close`` still has to record the receipt."""
+        s = self.base_session()
+        if self.info().get("backend") == "lambda":
+            from interplab.infra import lambda_session as ls
+            ls.Session(self.info()["dir"]).terminate(why)
+        elif s is not None and s.alive():
+            s.host.kill()
 
     def _copies(self):
         """Local folders that may hold copies of the base dir's small files: this host's done/ cache and the Lambda
@@ -315,7 +374,7 @@ class SharedHost:
     # -- start, reattach, stop
     def start(self, kind, cfg, max_minutes, reserved_usd, hourly_usd, *, idle_minutes=DEFAULT_IDLE_MINUTES,
               allow_launch=False, wait_capacity=0, python=None, env=None, files=None, settings=None, repo_info=None,
-              instance_count=None):
+              instance_count=None, max_hourly_usd=None):
         """Launch the shared host (recorded before launch) and wait until it answers; returns ``status()``."""
         from interplab.infra import gpu_transport as GT
         st = self.state()
@@ -326,13 +385,14 @@ class SharedHost:
             raise SystemExit(f"--max-minutes {max_minutes} at {hourly_usd} USD/h is {worst:.2f} USD, above the ledger "
                              f"reservation --reserved-usd {reserved_usd}")
         if kind == "lambda" and not (allow_launch and wait_capacity):
-            raise SystemExit("a Lambda launch needs --allow-launch and --wait-capacity <minutes> (AGENTS.md), after the "
-                             "the user's go-ahead and the ledger reservation")
+            raise SystemExit("a Lambda launch needs --allow-launch and --wait-capacity <minutes>, after the "
+                             "user's go-ahead and the ledger reservation")
         files = list(files or host_job_files())
         sett = host_settings(idle_minutes=float(idle_minutes), **(settings or {}))
         root = os.path.join(self.dir, "sessions")
         if kind == "lambda":
             backend = SharedLambdaBackend(cfg, files, root, allow_launch, wait_capacity, hourly_usd, sett, reserved_usd)
+            backend.max_hourly_usd = max_hourly_usd
             if repo_info is not None:
                 backend.inner.repo_info = repo_info
         else:
@@ -341,7 +401,7 @@ class SharedHost:
         extra = dict(kind=kind, max_minutes=float(max_minutes), reserved_usd=float(reserved_usd),
                      hourly_usd=float(hourly_usd), settings=sett, manifest=manifest(files),
                      pins={k: cfg[k] for k in PIN_KEYS}, chunk_mb=float(cfg["job.upload_chunk_mb"]), created=time.time())
-        hs = GT.HostSession(self.st_path, os.path.join(self.dir, "hs"), backend, cfg, max_minutes,
+        hs = GT.HostSession(self.st_path, os.path.join(self.dir, "hs"), backend, cfg, max_minutes, closed="fresh",
                             label="shared host", log=self.log, extra=extra, stages=False, instance_count=instance_count)
         hs.open()
         self.log(f"shared host open ({self.run_id()}): {self.dir}; studies join with --shared-host {self.dir}")
@@ -369,22 +429,36 @@ class SharedHost:
         if not self.alive():
             self.log("the shared host is not alive; nothing to stop")
             return False
+        if now and self.phase() not in SERVING_PHASES + STOPPED_PHASES:
+            # still in setup (or its status is unreadable): the supervisor would never read a stop file, so end the instance
+            self.abort("stop --now while the host was not serving")
+            return True
         with self.lock():
             self.handshake().send_stop()
         self.log("stop file sent to the shared host")
         if now:
             for row in self.queue():
                 if row["state"] == "running":
-                    from interplab.infra import gpu_session
-                    hs = gpu_session.Handshake(self.slot_transport(row["slot"]),
-                                               os.path.join(self.dir, "stops", row["slot"]))
-                    hs.send_stop()
-                    self.log(f"stop file sent to running slot {row['slot']}")
+                    self.stop_slot(row["slot"])
+        return True
+
+    def stop_slot(self, slot):
+        """A stop file in one study's slot: its orders not yet started are indexed not_run, and the slot ends."""
+        hs = project.current().hook("handshake")(self.slot_transport(slot), os.path.join(self.dir, "stops", slot))
+        hs.send_stop()
+        self.log(f"stop file sent to running slot {slot}")
+
+    def end_launching(self, why):
+        """End a rented host whose launch was cut off before it was recorded as open. False: no instance is known."""
+        info = self.info()
+        if self.state().get("status") != "launching" or info.get("backend") != "lambda" or not self.lambda_receipt().get("instance_id"):
+            return False
+        from interplab.infra import lambda_session as ls
+        ls.Session(info["dir"]).terminate(why)
         return True
 
     def close(self, timeout=3600):
         """Stop the host and wait for its instance to end (the termination check); record the receipt; return it."""
-        from interplab.infra import backends
         st = self.state()
         s = self.base_session()
         if s is None or st.get("status") != "open":
@@ -392,7 +466,7 @@ class SharedHost:
         if s.alive():
             self.stop()
         if self.info().get("backend") == "lambda":
-            info = backends.lambda_close(s, timeout)
+            info = part("close_rented")(s, timeout)
         else:
             t0 = time.time()
             while s.alive() and time.time() - t0 < timeout:
@@ -416,6 +490,8 @@ class SharedHost:
         names = set(self.base_names())
         nums = sorted({int(n[6:10]) for n in names if nm_shared.QUEUE_RE.match(n)} |
                       {int(r["n"]) for r in self.clients()})
+        st = self.state()   # a hand-over to another session splits the slots: the taker's start after first_n, the offerer's end at last_n
+        nums = [n for n in nums if n > int(st.get("first_n") or 0) and (st.get("last_n") is None or n <= int(st["last_n"]))]
         rows = []
         for n in nums:
             req = {k: v for k, v in (self.read_doc(nm_shared.queue_name(n)) or {}).items() if k != "config"}
@@ -515,15 +591,22 @@ class SharedHost:
         return out
 
 
+def _board_guard(host):
+    """The profile's ``board_attach`` before a study attaches; nothing in a project without a GPU board."""
+    fn = project.current().board_hook("board_attach")
+    if fn:
+        fn(host)
+
+
 def restart_helpers(sdir, max_usd, helpers=None, log=print):
     """Start a Lambda session's cost-cap controller, watchdog and side fetcher again where their recorded PID is gone
     (a container restart kills them; the instance keeps running). Returns ``{name: pid}``; shared by this module's
     ``reattach`` and ``interplab/infra/gpu_pool.py``."""
     helpers = dict(helpers or {})
-    cmds = dict(controller=[sys.executable, "-m", "interplab.infra.attach_controller", sdir, "all_done", "--max-usd",
+    cmds = dict(controller=[sys.executable, "-m", project.current().module("infra.attach_controller"), sdir, "all_done", "--max-usd",
                             f"{float(max_usd):.2f}"],
-                watchdog=[sys.executable, "-m", "interplab.infra.lambda_session", "watchdog", "--state", sdir],
-                fetch=[sys.executable, "-m", "interplab.core.launch", "fetch", "--session", sdir])
+                watchdog=[sys.executable, "-m", project.current().module("infra.lambda_session"), "watchdog", "--state", sdir],
+                fetch=[sys.executable, "-m", project.current().module("core.launch"), "fetch", "--session", sdir])
     for name, cmd in cmds.items():
         pid = helpers.get(name)
         if pid and _pid_alive(pid):
@@ -610,7 +693,7 @@ class SharedBackend:
                 raise RuntimeError(f"the shared host in {self.host.dir} is not open (status {st.get('status')}); start "
                                    "a new one, or run the study without --shared-host")
             if not st:
-                raise RuntimeError(f"no shared host is recorded in {self.host.dir} (python -m interplab.infra.shared_host start)")
+                raise RuntimeError(f"no shared host is recorded in {self.host.dir} (python -m {project.current().package}.infra.shared_host start)")
             if st.get("status") == "open":
                 try:
                     self.host.transport().jlist()
@@ -634,7 +717,6 @@ class SharedBackend:
     def check(self, prep):
         """Every reason this study cannot run on this host (empty: it may attach)."""
         from interplab.host import nm_orders
-        from interplab.infra import gpu_session
         st = self.host.state()
         man, out = st.get("manifest") or {}, []
         for f in self.files:
@@ -643,7 +725,7 @@ class SharedBackend:
                 out.append(f"{b}: not on the shared host (launch it from a checkout that has it)")
             elif man[b] != nm_orders.sha256_file(f):
                 out.append(f"{b}: differs from the shared host's copy (the host runs its launch checkout's host code: "
-                           "changed host code needs a new host, `python -m interplab.exp warm release --all`)")
+                           f"changed host code needs a new host, `python -m {project.current().package}.exp warm release --all`)")
         for f in self.extra_files:
             b = os.path.basename(f)
             if b in man:
@@ -652,8 +734,8 @@ class SharedBackend:
         for k, v in (st.get("pins") or {}).items():
             if self.cfg[k] != v:
                 out.append(f"{k}: {self.cfg[k]!r} differs from the host's {v!r} (installed at boot)")
-        out += gpu_session.key_problems(prep, self.cfg["host.key_patterns"], self.cfg["host.key_vars"])
-        out += gpu_session.repo_problems(gpu_session.host_repos(self.cfg), self.repo_info or gpu_session.hf_repo_info)
+        out += part("key_problems")(prep, self.cfg["host.key_patterns"], self.cfg["host.key_vars"])
+        out += part("repo_problems")(part("host_repos")(self.cfg), self.repo_info or part("repo_info"))
         return out
 
     def minutes(self, max_minutes):
@@ -666,8 +748,8 @@ class SharedBackend:
     def open(self, run_id, max_minutes):
         """Queue this study's slot (recorded here before it is sent; a rerun after a kill re-sends the same request)."""
         from interplab.host import nm_orders, nm_shared
-        from interplab.infra import backends
         self._wait_open()
+        _board_guard(self.host)
         path = self._client_path(run_id)
         rec = cio.read_json(path, {}, missing_ok=True) or None
         prep = os.path.join(os.path.dirname(path), run_id)
@@ -675,11 +757,11 @@ class SharedBackend:
             os.makedirs(prep, exist_ok=True)
             minutes = self.minutes(max_minutes)
             job = dict(run_id=run_id, max_minutes=minutes, study=self.study)
-            cfg_path = self.cfg.write(os.path.join(prep, "host_config.json"))
+            cfg_path = self.cfg.write(os.path.join(prep, os.path.basename(project.current().hook("host_config")())))
             nm_orders.atomic_write(os.path.join(prep, "job.json"), json.dumps(job, sort_keys=True))
             problems = self.check(prep)
             if problems:
-                raise backends.LaunchRefused("shared host: " + "; ".join(problems))
+                raise project.current().hook("launch_refused")("shared host: " + "; ".join(problems))
             left = self.host.time_left_s() / 60
             if left < minutes:
                 self.log(f"WARNING: the shared host has {left:.1f} min left, under this study's {minutes} min; its slot "
@@ -694,7 +776,7 @@ class SharedBackend:
                 rec = dict(n=n, slot=slot, run_id=run_id, study=self.study, minutes=minutes, max_usd=self.max_usd,
                            requested_unix=time.time(), host_run_id=self.host.run_id(),
                            request=dict(schema=nm_shared.SCHEMA, n=n, slot=slot, study=self.study, run_id=run_id,
-                                        config=open(cfg_path).read(), config_hash=self.cfg.hash, job=job,
+                                        config=open(cfg_path).read(), config_name=os.path.basename(cfg_path), config_hash=self.cfg.hash, job=job,
                                         max_minutes=minutes, max_usd=self.max_usd, requested_unix=time.time()))
                 cio.write_json(path, rec)   # recorded before it is sent
                 for f in self.extra_files:   # before the request: the slot must find its op files when it starts
@@ -708,32 +790,30 @@ class SharedBackend:
         self._wait_accepted(rec)
         return SlotSession(self.host, dict(self.session_info(run_id), slot=rec["slot"], n=rec["n"],
                                            host_run_id=rec["host_run_id"]))
-
     def _send_extra(self, path):
         """Send one of the study's own op files into the host's job folder: a new file, or the identical one this
         sandbox sent before. Another file of that name already on the host is refused, never replaced."""
-        from interplab.infra import backends
         name = os.path.basename(path)
         with open(path) as fh:
             text = fh.read()
         try:
             self.host.handshake().put_new(name, text)
         except RuntimeError as e:
-            raise backends.LaunchRefused(f"shared host: {name}: a different file of this name is already on the host "
-                                         f"({e}). Rename your op file, or close the host and start a new one "
-                                         "(python -m interplab.exp warm release --all)") from None
+            raise project.current().hook("launch_refused")(
+                f"shared host: {name}: a different file of this name is already on the host ({e}). Rename your op file, or close the host and start a new one "
+                f"(python -m {project.current().package}.exp warm release --all)") from None
+
 
     def _wait_accepted(self, rec, limit_s=300):
         """Wait until the host has created the slot's directory (seconds), so the caller's reachability wait passes at
         once; a refusal (host stopping, a bad config) raises with the host's reason."""
         from interplab.host import nm_shared
-        from interplab.infra import backends
         t0 = time.time()
         while time.time() - t0 < limit_s:
             acc = self.host.read_doc(nm_shared.accepted_name(rec["n"]))
             if acc is not None:
                 if not acc.get("ok"):
-                    raise backends.LaunchRefused(f"the shared host refused {rec['slot']}: {acc.get('why')}")
+                    raise project.current().hook("launch_refused")(f"the shared host refused {rec['slot']}: {acc.get('why')}")
                 return acc
             if not self.host.alive() or self.host.stopped():
                 raise HostStopped("the shared host stopped before it accepted this study")
@@ -753,7 +833,6 @@ class SharedBackend:
     def close(self, session, timeout=3600):
         """Detach: wait for the slot's end (the caller sent its stop file) and return the study's receipt, its share."""
         from interplab.host import nm_shared
-        from interplab.infra import backends
         info = session.info
         if not info.get("slot"):
             return dict(seconds=0.0, cost_usd=0.0, host="shared", shared_host=self.host.dir, note="never queued")
@@ -771,7 +850,7 @@ class SharedBackend:
                             slot=info["slot"], n=n, reason="never_started")
             why = f"slot {info['slot']} has no end record (host alive: {self.host.alive()}, waited {timeout} s)"
             path = self.host.st_path
-            backends.warn_unknown_cost(path, why)
+            part("warn_unknown_cost")(path, why)
             return dict(seconds=None, cost_usd=None, cost_unknown=True, cost_unknown_reason=why, receipt_path=path,
                         host=f"shared:{self.host.host_type()}", shared_host=self.host.dir, slot=info["slot"], n=n)
         cost = share_units(doc["seconds"], hourly) / UNIT
@@ -786,30 +865,34 @@ class SharedBackend:
 def host_cfg(model_run, types, hourly_usd):
     """The shared host's own config: host_config.json with the first model to prefetch at boot (the tiny model under
     INTERPLAB_TEST), the instance types and the price. Each study brings its own config to its slot."""
-    from interplab.common.hostcfg import build_cfg
-    return build_cfg([], {"model.run": model_run, "host.instance_types": list(types), "host.hourly_usd": float(hourly_usd)})
+    return project.current().hook("build_cfg")([], {"model.run": model_run, "host.instance_types": list(types), "host.hourly_usd": float(hourly_usd)})
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="python -m interplab.infra.shared_host", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog=f"python -m {project.current().package}.infra.shared_host", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start", help="launch the shared host (paid: after the user's go-ahead and a ledger reservation)")
     s.add_argument("--dir", required=True)
     s.add_argument("--max-minutes", type=float, required=True, help="the host's hard limit")
     s.add_argument("--reserved-usd", type=float, required=True, help="the ledger reservation; the cost-cap controller's cap")
     s.add_argument("--hourly-usd", type=float, required=True, help="the price of --types (worst case: minutes x price)")
-    s.add_argument("--types", nargs="+", required=True,
-                   help="instance types to try, in order (no default: name the types that --hourly-usd prices)")
-    s.add_argument("--model-run", default="model.default", help="the model the boot prefetches (each queued study's "
+    s.add_argument("--types", nargs="+", required=project.current().strict, default=["gpu_1x_h100_pcie"],
+                   help="instance types to try, in order (name the types that --hourly-usd prices)")
+    s.add_argument("--model-run", default=(project.current().extra("default_model") or (lambda: "model.default"))(), help="the model the boot prefetches (each queued study's "
                                                                "own model is prefetched once its slot is accepted)")
     s.add_argument("--idle-minutes", type=float, default=DEFAULT_IDLE_MINUTES, help="stop with nothing queued this long")
     s.add_argument("--slot-idle-minutes", type=float, default=DEFAULT_IDLE_MINUTES,
                    help="end a study's slot after this long with no new orders (a dead driver frees the host)")
     s.add_argument("--backend", choices=["lambda", "local"], default="lambda", help="local: emulated (INTERPLAB_TEST=1)")
-    paid.add_flag(s)
+    if project.current().strict:
+        paid.add_flag(s)
     s.add_argument("--allow-launch", action="store_true")
     s.add_argument("--wait-capacity", type=int, default=0)
     s.add_argument("--python", default=None, help="the interpreter of a local host")
+    w = sub.add_parser("wait-ready", help="block until the host is serving (not just reachable); exit 1 on timeout")
+    w.add_argument("--dir", required=True)
+    w.add_argument("--timeout-minutes", "--timeout", type=float, default=25.0, dest="timeout_minutes")
+    w.add_argument("--abort-on-timeout", action="store_true", help="terminate the host when it is not serving in time")
     for name in ("status", "queue", "receipt", "reattach"):
         p = sub.add_parser(name)
         p.add_argument("--dir", required=True)
@@ -819,13 +902,22 @@ def main(argv=None):
     t.add_argument("--wait", action="store_true", help="wait for the instance's termination check and the receipt")
     a = ap.parse_args(argv)
     if a.cmd == "start" and a.backend == "lambda":
-        paid.require(a.experimental)          # first: before the host folder, a ledger read or any network call
+        paid.require(getattr(a, "experimental", False))          # first: before the host folder, a ledger read or any network call
     h = SharedHost(a.dir)
     if a.cmd == "start":
         out = h.start(a.backend, host_cfg(a.model_run, a.types, a.hourly_usd), a.max_minutes, a.reserved_usd,
                       a.hourly_usd, idle_minutes=a.idle_minutes, allow_launch=a.allow_launch,
                       wait_capacity=a.wait_capacity, python=a.python,
                       settings=dict(slot_idle_minutes=a.slot_idle_minutes))
+    elif a.cmd == "wait-ready":
+        try:
+            out = h.wait_ready(a.timeout_minutes)
+        except TimeoutError as e:
+            out = dict(ready=False, error=str(e))
+            if a.abort_on_timeout:
+                out["aborted"] = h.abort(f"not serving within {a.timeout_minutes:g} min")
+            print(json.dumps(out, indent=1, default=str))
+            raise SystemExit(1)
     elif a.cmd == "status":
         out = h.status()
     elif a.cmd == "queue":

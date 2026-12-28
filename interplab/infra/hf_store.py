@@ -12,9 +12,10 @@ token never goes to a GPU host. Library helpers for ``interplab/exp/hf_sync.py``
 import argparse
 import os
 
-from interplab.common import settings
+from interplab.common import env as cenv
+from interplab.common import project, settings
 
-CARD = """---
+KIT_CARD = """---
 license: other
 ---
 
@@ -26,13 +27,22 @@ folder per study. This dataset is private. Do not make it public without the use
 
 
 def repo_id():
-    """The user's dataset ("user/name"); a clear error when none is set."""
-    rid = (settings.hf_dataset() or "").strip()
+    """The project's dataset ("user/name"): the setting ``HF_DATASET``, the profile's, then ``settings.json``; a clear error when none is set."""
+    rid = (cenv.get("HF_DATASET") or project.current().dataset or settings.hf_dataset() or "").strip()
     user, _, name = rid.partition("/")
     if not user or not name or "/" in name:
         raise SystemExit("no results dataset is set: put \"hf_dataset\": \"<user>/<name>\" in settings.json "
                          "(or set INTERPLAB_HF_DATASET), then run `python -m interplab.infra.hf_store create`")
     return rid
+
+
+def __getattr__(name):       # older callers read these two as constants
+    if name == "REPO_ID" and not project.current().strict:
+        return repo_id()
+    if name == "CARD":
+        own = project.current().extra("dataset_card")
+        return own() if own else KIT_CARD
+    raise AttributeError(name)
 
 
 def api():
@@ -57,6 +67,8 @@ _SEEN_PRIVATE = set()       # datasets this process has already seen to be priva
 def require_private():
     """Refuse to upload to a dataset that is public. `create` makes the dataset private, but a dataset can be made, or
     made public, on the hub by hand: so every upload asks first (once a process for each dataset)."""
+    if not project.current().strict:
+        return
     rid = repo_id()
     if rid in _SEEN_PRIVATE:
         return
@@ -126,8 +138,8 @@ def upload_dir(local_dir, prefix, message):
         for f in sorted(files):
             src = os.path.join(dirpath, f)
             pairs.append((src, prefix.rstrip("/") + "/" + os.path.relpath(src, local_dir)))
-    if "README.md" not in list_paths(""):
-        pairs = [(CARD.encode(), "README.md")] + pairs
+    if project.current().extra("dataset_card") or "README.md" not in list_paths(""):      # a project's own card is kept up to date
+        pairs = [(__getattr__("CARD").encode(), "README.md")] + pairs
     upload_files(pairs, message)
 
 

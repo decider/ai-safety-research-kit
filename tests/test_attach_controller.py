@@ -161,3 +161,14 @@ def test_cost_deadline_is_time_times_price_from_the_launch_request():
     for bad in (dict(), dict(hourly_usd=3.0), dict(hourly_usd=-1, launch_requested_unix=START),
                 dict(hourly_usd="3", launch_requested_unix=START), dict(hourly_usd=float("nan"), launch_requested_unix=START)):
         assert ac.cost_deadline(bad, 1.5) is None
+
+
+def test_a_failed_boot_is_fetched_and_recorded_as_such(tmp_path, monkeypatch, capsys):
+    def step(h):
+        if not h.posts:          # a terminated host stays terminated
+            h.boot()
+            h.inst = dict(h.inst, phase=ls.BOOT_FAILED)
+    h = Host(tmp_path, monkeypatch, step)
+    h.run(monkeypatch)
+    assert h.receipt()["terminate_reason"] == "boot_failed" and h.now < START + 300
+    assert "the host did not set up" in capsys.readouterr().out

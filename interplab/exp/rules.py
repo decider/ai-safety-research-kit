@@ -19,9 +19,9 @@ from typing import Callable
 from interplab.exp import ops as O
 from interplab.exp.spec import Problem, StudySpec, code_hash, locked_hash, spec_hash
 
-from interplab.common import settings as _settings
+from interplab.common import project
 
-MAX_INSTANCES = _settings.max_gpu_instances()   # the user's limit on GPU instances at once (settings.json)
+MAX_INSTANCES = project.current().max_instances   # the project's limit on GPU instances at once
 RECOVERY_FACTOR = 1.25                 # a recovery (crash or out-of-memory rerun) may run 25% over its cap
 MAX_CUT_SHARE = 0.10                   # "more than 10% of episodes ending at a cap is a design failure"
 from interplab.exp.evaluators import KINDS as _EVALUATOR_CLASSES
@@ -171,11 +171,13 @@ def _kind(s, ctx):
 @rule("max_gpus_limit", "1 <= max_gpus <= the user's instance limit", "more GPU instances at once than the user allows")
 def _gpus(s, ctx):
     if s.kind == "gpu" and not 1 <= s.hardware.max_gpus <= MAX_INSTANCES:
-        yield (f"max_gpus {s.hardware.max_gpus} must be 1..{MAX_INSTANCES} (max_gpu_instances in settings.json is "
-               f"{MAX_INSTANCES}; only the user raises it)")
+        yield f"max_gpus {s.hardware.max_gpus} must be 1..{MAX_INSTANCES} (the limit on GPU instances at once; only the user raises it)"
 
 
-@rule("time_limit_generous", "max_minutes >= boot (25) + 2 x the work estimate",
+HIGH_PLUS_MINUTES = 10
+
+
+@rule("time_limit_generous", "max_minutes >= boot (25) + 2 x the work estimate (or, warned, boot + work + 10)",
       "a slow boot that used up the time limit and skipped the work")
 def _time(s, ctx):
     if s.kind != "gpu":
@@ -185,9 +187,54 @@ def _time(s, ctx):
         yield "give hardware.work_minutes_estimate (from a timed slice or earlier receipts)"
         return
     need = h.boot_minutes + 2 * h.work_minutes_estimate
-    if h.max_minutes < need:
-        yield (f"max_minutes {h.max_minutes:g} < boot {h.boot_minutes:g} + 2 x work {h.work_minutes_estimate:g} = "
-               f"{need:g}: a slow boot would skip the work")
+    if h.max_minutes >= need:
+        return
+    msg = (f"max_minutes {h.max_minutes:g} < boot {h.boot_minutes:g} + 2 x work {h.work_minutes_estimate:g} = "
+           f"{need:g}: a slow boot would skip the work")
+    # To keep the worst case low, a limit of at least the high-case minutes
+    # (boot_minutes + work_minutes_estimate, as the spec states them) plus 10 is allowed, with this warning kept.
+    if h.max_minutes >= h.boot_minutes + h.work_minutes_estimate + HIGH_PLUS_MINUTES:
+        yield _p("time_limit_generous", "", msg + f"; allowed under the high-case + {HIGH_PLUS_MINUTES} rule "
+                 "so a slow boot may stop the run early", "warning")
+        return
+    yield msg
+
+
+def _wants_envelope(s):
+    """Whether this project warns about a study that states no runtime envelope (its own ``envelope_expected``)."""
+    fn = project.current().extra("envelope_expected")
+    return bool(fn and fn(s.id))
+
+
+@rule("runtime_envelope", "opted-in specs (and, warned, others): max_minutes >= boot + 2 x work + extension + tail (the tail counts the pool's real "
+      "deadline margin), and its worst case fits cap_usd", "a limit sized on test values can stop a study before it has all its answers")
+def _envelope(s, ctx):
+    if s.kind != "gpu":
+        return
+    from interplab.exp import costing as C
+    h = s.hardware
+    opted = h.envelope is not None
+    if not opted:
+        # A spec without the block: a warning from its boot and work estimates (frozen specs cannot change their fields).
+        if not _wants_envelope(s) or h.work_minutes_estimate is None:
+            return
+        need = h.boot_minutes + 2 * h.work_minutes_estimate + C.pool_margin_minutes()
+        if h.max_minutes + 1e-9 < need:
+            yield _p("runtime_envelope", "", f"no hardware.envelope: max_minutes {h.max_minutes:g} < boot {h.boot_minutes:g} + 2 x work "
+                     f"{h.work_minutes_estimate:g} + the pool's {C.pool_margin_minutes():g}-minute margin = {need:g}; add hardware.envelope "
+                     "for the error form", "warning")
+        return
+    e = h.envelope
+    env = C.runtime_envelope(e["work_minutes"], e["boot_minutes"], hourly_usd=h.worst_hourly_usd or 1.0,
+                             shutdown_min=e.get("shutdown_minutes", 10.0), extension_min=e.get("extension_minutes", 0.0),
+                             factor=e.get("factor", C.RULE_WORK_FACTOR), gpus=max(h.max_gpus, 1))
+    if h.max_minutes + 1e-9 < env.hard_min:
+        yield (f"max_minutes {h.max_minutes:g} < hard deadline {env.hard_min:g} = boot and load {env.boot_min:g} + useful window "
+               f"{env.window_min:g} ({env.factor:g} x work {env.work_min:g}) + extension {env.extension_min:g} + tail {env.tail_min:g} "
+               f"(pool margin {env.pool_margin_min:g}, shutdown {env.shutdown_min:g}): the pool stops claiming work "
+               f"{env.pool_margin_min:g} minutes before max_minutes, so the batch cannot finish in its useful window")
+    if s.cap_usd > 0 and h.max_minutes + 1e-9 >= env.hard_min and env.worst_usd > s.cap_usd + 1e-9:
+        yield f"the envelope's worst case {env.worst_usd:.4f} USD is above cap_usd {s.cap_usd:g}"
 
 
 @rule("gen_caps_present", "every generating op has max_new_tokens",
@@ -390,6 +437,13 @@ def _evals(s, ctx):
                                                   "never runs: name it in a measure's `evaluator`, or remove it", "warning")
 
 
+@rule("no_batches", "no evaluator uses the Batches API", "a batch can take hours to come back")
+def _batches(s, ctx):
+    for e in s.evaluators:
+        if e.batch or str(e.args.get("api", "")).lower() == "batches":
+            yield f"evaluator {e.name!r} asks for Batches; use direct calls (common/llm.Caller)"
+
+
 @rule("stage_reads", "an op reads only earlier ops; no cycles",
       "a grader that ran beside the run and graded a fraction of its outputs")
 def _reads(s, ctx):
@@ -446,13 +500,14 @@ def _host_model(s, ctx):
         return
     key, pin = got
     if want is None:                      # nothing to compare with: say which model the host will load
-        yield _p("host_model_matches_spec", "", f"the spec names no models.run, so the host loads {key} = "
-                 f"{pin.get('repo')}@{str(pin.get('revision'))[:12]}: name the model in the spec", "warning")
+        if project.current().strict:
+            yield _p("host_model_matches_spec", "", f"the spec names no models.run, so the host loads {key} = "
+                     f"{pin.get('repo')}@{str(pin.get('revision'))[:12]}: name the model in the spec", "warning")
         return
     if (pin.get("repo"), pin.get("revision")) != (want.repo, want.revision):
         yield (f"the host would load {key} = {pin.get('repo')}@{pin.get('revision')}, but spec models.run is "
-               f"{want.repo}@{want.revision}: the Study's config_overrides set another model.run; remove that "
-               "override (the host then loads spec.models.run) or make the spec name the model you mean")
+               f"{want.repo}@{want.revision}: " + ("the Study's config_overrides set another model.run; remove that override (the host then loads spec.models.run)"
+               if project.current().strict else "set the Study's config_overrides {\"model.run\": <the pin entry that matches>}; the host never reads spec.models"))
 
 
 @rule("no_credentials", "no value looks like a key or token", "credentials in the repo or on GPU hosts")
@@ -472,21 +527,21 @@ def _smoke(s, ctx):
         return
     r = rec.smoke_receipt()
     if not r:
-        yield "no smoke receipt: run `python -m interplab.exp smoke <spec>` first"
+        yield f"no smoke receipt: run `python -m {project.current().package}.exp smoke <spec>` first"
     elif r.get("spec_hash") != spec_hash(s):
         yield (f"the smoke receipt is for spec {str(r.get('spec_hash'))[:12]}, not this spec {spec_hash(s)[:12]}: "
                "run smoke again")
-    elif r.get("passed") and r.get("code_hash") != code_hash(ctx.get("code_paths") or [rec.path("study.py")]):
+    elif project.current().strict and r.get("passed") and r.get("code_hash") != code_hash(ctx.get("code_paths") or [rec.path("study.py")]):
         yield ("the study's code (study.py or an op file) changed after the smoke run, or the smoke receipt has no code "
-               "hash: run `python -m interplab.exp smoke <spec>` again")
+               f"hash: run `python -m {project.current().package}.exp smoke <spec>` again")
     elif not r.get("passed") and r.get("error") == SMOKE_UNFINISHED:
         yield "the last smoke run did not finish (it was stopped, or it is still running): run smoke again"
     elif not r.get("passed"):
         yield f"the last smoke run failed ({r.get('error') or r.get('problems')}): fix it and run smoke again"
-    elif s.kind == "gpu" and r.get("host_pass_skipped") and not ctx.get("test_model_ok"):
+    elif project.current().strict and s.kind == "gpu" and r.get("host_pass_skipped") and not ctx.get("test_model_ok"):
         # A unit the real host code cannot run or save can waste a paid GPU: the in-process smoke does not show it.
         yield ("the smoke run skipped the pass through the real host code (--no-pool-local), and a rented GPU needs "
-               "it: run `python -m interplab.exp smoke <spec>` again without that flag")
+               f"it: run `python -m {project.current().package}.exp smoke <spec>` again without that flag")
 
 
 @rule("locked_unchanged", "once data exists, the locked fields are unchanged unless the user amended them",
@@ -538,7 +593,7 @@ def deadline_extension(lock, s):
     return None
 
 
-BUILTIN_METRICS = ("cut_at_cap_share", "empty_share", "error_share", "mean_tool_calls")
+BUILTIN_METRICS = ("cut_at_cap_share", "empty_share", "error_share", "rate_per_min", "mean_tool_calls")
 
 
 def validate(spec: StudySpec, mode: str = "validate", record=None, metrics=(), amend: str | None = None,
@@ -547,9 +602,10 @@ def validate(spec: StudySpec, mode: str = "validate", record=None, metrics=(), a
     machine (smoke, ``local`` or ``pool-local``), so a CPU test model is allowed."""
     ctx = dict(record=record, metrics=tuple(metrics), amend=amend, test_model_ok=test_model_ok, host_model=host_model,
                code_paths=code_paths)
+    packs = spec.rule_packs if project.current().strict else tuple(PACKS)      # a strict project asks for a pack by name; elsewhere every pack always runs
     out = []
     for rid, prevents, modes, fn, pack in _CHECKS:
-        if mode not in modes or (pack is not None and pack not in spec.rule_packs):
+        if mode not in modes or (pack is not None and pack not in packs):
             continue
         for x in fn(spec, ctx) or ():
             out.append(x if isinstance(x, Problem) else Problem(rid, x, prevents))

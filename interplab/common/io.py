@@ -1,4 +1,4 @@
-"""Small file helpers shared across the repo: JSON read and write, text hashes, file-name slugs.
+"""Small file helpers shared across the repo: JSON read and write, text hashes, file-name slugs, list chunks.
 
 Stdlib only (numpy is used only if a value needs it), no work at import time. Helpers a GPU host also needs live in
 the stdlib-only host modules, which are uploaded as loose files and cannot import this package; import them from
@@ -21,6 +21,11 @@ def sha256_text(text):
 def slug(pole_key):
     """A file-name-safe form of a pole key: ``L3/N7:pos`` -> ``L3_N7_pos``."""
     return pole_key.replace("/", "_").replace(":", "_")
+
+
+def chunks(seq, n):
+    """``seq`` cut into consecutive slices of at most ``n`` items (the last may be shorter); ``n`` must be positive."""
+    return [seq[i:i + n] for i in range(0, len(seq), n)]
 
 
 def json_default(o):

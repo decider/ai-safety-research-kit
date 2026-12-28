@@ -4,6 +4,7 @@ The script is checked as text, parsed by `bash -n`, and its filesystem blocks ru
 import json
 import os
 import re
+import shutil
 import subprocess
 
 import pytest
@@ -180,3 +181,39 @@ def test_session_stamps_booting_active_jupyter_and_first_ready(tmp_path, monkeyp
     r = s.r
     assert r["booting_unix"] == T0 and r["active_unix"] == T0 + 40 and r["jupyter_unix"] == r["active_unix"]
     assert r["first_ready_unix"] == r["phases"][2][1] and r["phases"][2][0] == "shared_serving"
+
+
+def test_uv_install_retries_and_falls_back_to_pip():
+    # A host that cannot reach astral.sh for a few minutes would otherwise mean uv never installed and the job died without packages.
+    import inspect
+    from interplab.infra import lambda_session
+    src = inspect.getsource(lambda_session)
+    assert "--connect-timeout 20 --max-time 120 https://astral.sh/uv/install.sh" in src
+    assert 'UV_TRIES="1 2 3 4 5"' in src
+    assert "python3 -m pip install --user uv" in src
+
+
+# ---- the job files travel as xz: opened by tar, or by Python on a host whose tar cannot
+def unpack(tmp_path, with_xz):
+    job, host, tools = tmp_path / "job", tmp_path / "host", tmp_path / "bin"
+    for d in (job, host, tools):
+        d.mkdir()
+    (job / "runner.py").write_text("print('hi')\n" * 5000)
+    (job / "data.bin").write_bytes(os.urandom(3000))
+    (job / "run.sh").write_text("true\n")
+    (job / "run.sh").chmod(0o755)
+    text = ls.boot_script(str(job), "true", ["true"])
+    start = text.index("echo '" + ls.bundle(str(job))[:40])
+    lines = text[start:text.index("chown -R", start)]
+    for name in ("base64", "rm", "tar", "python3", "bash", *(("xz",) if with_xz else ())):
+        (tools / name).symlink_to(shutil.which(name, path="/usr/bin:/bin") or shutil.which(name))
+    out = subprocess.run([str(tools / "bash"), "-c", lines], cwd=host, env=dict(PATH=str(tools)), capture_output=True, text=True)
+    assert {p.name: p.read_bytes() for p in host.iterdir()} == {p.name: p.read_bytes() for p in job.iterdir()}, out.stderr
+    assert os.access(host / "run.sh", os.X_OK)
+    return out
+
+
+@pytest.mark.parametrize("with_xz", [True, False])
+def test_the_host_unpacks_the_same_files_with_or_without_the_xz_program(tmp_path, with_xz):
+    out = unpack(tmp_path, with_xz)
+    assert out.returncode == 0 and ("xz" in out.stderr) is (not with_xz)

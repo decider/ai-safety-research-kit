@@ -43,7 +43,7 @@ ENTRY_POINTS = ("interplab.exp", "interplab.ledger", "interplab.doctor", "interp
                 "interplab.infra.shared_host", "interplab.infra.lambda_session", "interplab.infra.attach_controller",
                 "interplab.infra.smoke_gpu_pool", "tools.export_fresh")
 # Flags of other programs that the documents show (uv, pip, pytest, git).
-OTHER_PROGRAMS = {"--torch-backend", "--python", "--help", "--durations", "--basetemp", "--rcfile", "--init-file"}  # bash: hooks
+OTHER_PROGRAMS = {"--torch-backend", "--only-binary", "--python", "--help", "--durations", "--basetemp", "--rcfile", "--init-file"}  # bash: hooks
 FLAG = re.compile(r"--[a-z][a-z0-9-]*")
 
 
@@ -202,10 +202,13 @@ def test_every_subcommand_of_the_two_main_programs_is_named_in_a_document(module
     assert not missing, f"no document names these subcommands of `python -m {module}`: {missing}"
 
 
+ENV_READ = re.compile(r"""(?:\bcenv\.(?:get|on)|\benv\.on|\bcurrent\(\)\.env)\(\s*["']([A-Z][A-Z0-9_]*)["']""")     # a setting read under the project's prefix
+
+
 def code_env_names():
     names = set()
     for p in (KIT / "interplab").rglob("*.py"):
-        names |= set(ENV_NAME.findall(p.read_text()))
+        names |= set(ENV_NAME.findall(p.read_text())) | {"INTERPLAB_" + n for n in ENV_READ.findall(p.read_text())}
     for p in (KIT / "hooks").glob("*.py"):
         names |= set(ENV_NAME.findall(p.read_text()))
     return names - NOT_OURS

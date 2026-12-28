@@ -13,9 +13,14 @@ import os
 import time
 from pathlib import Path
 
+from interplab.common import env
+
 LOCK_NAME = ".live_run.lock"
-OVERRIDE_ENV = "INTERPLAB_ALLOW_TESTS_IN_LIVE_CHECKOUT"
-REPO_ROOT = Path(__file__).resolve().parents[2]
+OVERRIDE = "ALLOW_TESTS_IN_LIVE_CHECKOUT"
+OVERRIDE_ENV = "INTERPLAB_" + OVERRIDE
+HERE = Path(__file__).resolve()
+#: The checkout: the nearest folder above that holds .git (the package may sit in a subfolder), else the folder above the package.
+REPO_ROOT = next((folder for folder in HERE.parents if (folder / ".git").exists()), HERE.parents[2])
 
 
 def lock_path(root=None):
@@ -66,7 +71,7 @@ def message(doc, root=None):
 
 def refuse_if_live(root=None, environ=None):
     """Return an error text when a live run holds this checkout, else None."""
-    if (environ if environ is not None else os.environ).get(OVERRIDE_ENV) == "1":
+    if env.on(OVERRIDE, environ):
         return None
     doc = live_holder(root)
     return message(doc, root) if doc else None

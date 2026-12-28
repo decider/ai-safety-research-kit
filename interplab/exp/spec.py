@@ -15,9 +15,13 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from interplab.common import project
+
 KINDS = ("gpu", "api", "cpu")
 ROLES = ("treatment", "twin", "base", "control")
 BAR_RULES = (">=", ">", "<=", "<", "custom")
+LOCKED_FIELDS = ("question", "measures.primary", "bar", "stop_rule", "cap_usd", "hardware.max_minutes",
+                 "hardware.max_gpus", "arms", "seeds", "generation", "waves")
 MAX_MINUTES_EXTENSION = 0.25   # one deadline extension of up to 25% of max_minutes, logged
 
 
@@ -75,6 +79,18 @@ class Hardware:
     max_minutes: float = 0.0
     boot_minutes: float = 25.0
     work_minutes_estimate: float | None = None
+    # Opt-in runtime envelope : {"work_minutes": W, "boot_minutes": B, "shutdown_minutes": S, "extension_minutes": X,
+    # "factor": 2.0}. Left out of the spec's canonical document when unset, so existing specs keep their hashes.
+    envelope: Mapping[str, float] | None = None
+    # Opt-in setup limit in minutes: the pool's unit stall clock starts when the host reports serving; a host that
+    # is still in setup or model load this many minutes after the order was sent ends the run with its evidence saved. Left out of the
+    # spec's canonical document when unset, so existing specs keep their hashes.
+    setup_minutes: float | None = None
+    # Opt-in: vLLM's environment is installed while the boot downloads the model (interplab/infra/engine_env.py). Left out when unset, as above.
+    engine_ahead: bool | None = None
+    # Opt-in, 1 to 4: this many batches of units wait on the host behind the running one, and many units' files travel in one download
+    # (interplab/infra/pool_stream.py). Left out when unset, as above.
+    rows_ahead: int | None = None
 
     @property
     def worst_hourly_usd(self) -> float:
@@ -97,12 +113,14 @@ class GenerationCaps:
 @dataclass(frozen=True)
 class OpUse:
     """A stage of work: one registered op with its fixed args. ``reads`` names earlier stages whose complete outputs it
-    needs; ``reward`` names evaluators a training op optimizes (the optional ``detection`` rule pack checks that a monitor is never a training reward)."""
+    needs; ``reward`` names evaluators a training op optimizes, and ``penalty`` names monitors that take points away from
+    caught samples (the optional ``detection`` rule pack checks both, and that the held-out monitor is in neither)."""
     name: str
     op: str
     args: Mapping[str, Any] = field(default_factory=dict)
     reads: tuple[str, ...] = ()
     reward: tuple[str, ...] = ()
+    penalty: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +130,7 @@ class EvaluatorUse:
     cap_usd: float = 0.0
     monitor: bool = False
     model: str | None = None
+    batch: bool = False
     args: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -188,7 +207,55 @@ class StudySpec:
         d.pop("path", None)
         if not d.get("rule_packs"):
             d.pop("rule_packs", None)      # absent when empty, so a spec without packs hashes as before
+        for o in d["ops"]:
+            if not o.get("penalty"):
+                o.pop("penalty", None)     # opt-in field: a spec without penalties hashes as before
+        if project.current().strict:
+            for e in d["evaluators"]:
+                e.pop("batch", None)       # the field is only read to refuse it; the kit's hashes never held it
+        if d["hardware"].get("envelope") is None:      # opt-in field: absent specs hash exactly as before
+            d["hardware"].pop("envelope", None)
+        if d["hardware"].get("setup_minutes") is None:
+            d["hardware"].pop("setup_minutes", None)
+        if d["hardware"].get("engine_ahead") is None:
+            d["hardware"].pop("engine_ahead", None)
+        if d["hardware"].get("rows_ahead") is None:
+            d["hardware"].pop("rows_ahead", None)
         return d
+
+
+ENVELOPE_KEYS = ("work_minutes", "boot_minutes", "shutdown_minutes", "extension_minutes", "factor")
+
+
+def _setup_minutes(value, where, r):
+    """The optional ``hardware.setup_minutes``: a positive number of minutes."""
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not value > 0:
+        r.bad(where, "must be a positive number of minutes")
+        return None
+    return float(value)
+
+
+def _envelope(doc, where, r):
+    """The optional ``hardware.envelope`` block: known keys, positive numbers (extension may be 0)."""
+    if doc is None:
+        return None
+    if not isinstance(doc, dict):
+        r.bad(where, "must be an object")
+        return None
+    out = {}
+    for k, v in doc.items():
+        if k not in ENVELOPE_KEYS:
+            r.bad(f"{where}.{k}", f"unknown key; use {ENVELOPE_KEYS}")
+        elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
+            r.bad(f"{where}.{k}", "must be a number of at least 0")
+        else:
+            out[k] = float(v)
+    for k in ("work_minutes", "boot_minutes"):
+        if k not in out:
+            r.bad(f"{where}.{k}", "required")
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ hashing
@@ -304,12 +371,12 @@ def parse(doc: dict, path=None) -> tuple[StudySpec | None, list[Problem]]:
 
     def op(x, wh):
         return OpUse(g(x, "name", str, wh) or "?", g(x, "op", str, wh) or "?", dict(g(x, "args", dict, wh, default={}) or {}),
-                     r.strs(x, "reads", wh), r.strs(x, "reward", wh))
+                     r.strs(x, "reads", wh), r.strs(x, "reward", wh), r.strs(x, "penalty", wh))
 
     def ev(x, wh):
         return EvaluatorUse(g(x, "name", str, wh) or "?", g(x, "kind", str, wh) or "?",
                             g(x, "cap_usd", float, wh, default=0.0) or 0.0, bool(g(x, "monitor", bool, wh, default=False)),
-                            g(x, "model", str, wh, default=None),
+                            g(x, "model", str, wh, default=None), bool(g(x, "batch", bool, wh, default=False)),
                             dict(g(x, "args", dict, wh, default={}) or {}))
 
     def hc(x, wh):
@@ -334,7 +401,13 @@ def parse(doc: dict, path=None) -> tuple[StudySpec | None, list[Problem]]:
                   g(hd, "max_gpus", int, f"{w}.hardware", default=0) or 0,
                   g(hd, "max_minutes", float, f"{w}.hardware", default=0.0) or 0.0,
                   g(hd, "boot_minutes", float, f"{w}.hardware", default=25.0),
-                  g(hd, "work_minutes_estimate", float, f"{w}.hardware", default=None))
+                  g(hd, "work_minutes_estimate", float, f"{w}.hardware", default=None),
+                  _envelope(hd.get("envelope"), f"{w}.hardware.envelope", r),
+                  _setup_minutes(hd.get("setup_minutes"), f"{w}.hardware.setup_minutes", r),
+                  g(hd, "engine_ahead", bool, f"{w}.hardware", default=None),
+                  g(hd, "rows_ahead", int, f"{w}.hardware", default=None))
+    if hw.rows_ahead is not None and not 1 <= hw.rows_ahead <= 4:
+        r.bad(f"{w}.hardware.rows_ahead", "must be 1 to 4, or left out")
     gen = None
     gd = g(doc, "generation", dict, w, default=None)
     if gd is not None:

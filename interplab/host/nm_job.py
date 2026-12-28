@@ -72,7 +72,7 @@ def names(directory=None):
 
 
 def load_cfg():
-    return nm_config.load(os.path.join(OUT, "host_config.json"), test=False)
+    return nm_config.load(nm_config.find(OUT), test=False)
 
 
 def hard_deadline(job, started, directory=None):
@@ -83,8 +83,9 @@ def hard_deadline(job, started, directory=None):
         d = read_json(nm_orders.deadline_name(n), {}, directory)
         if isinstance(d.get("deadline_unix"), (int, float)):
             return float(d["deadline_unix"])
-    if os.environ.get("INTERPLAB_DEADLINE_UNIX"):
-        return float(os.environ["INTERPLAB_DEADLINE_UNIX"])
+    for name in ("INTERPLAB_DEADLINE_UNIX", "FACTORY_DEADLINE_UNIX"):      # the launcher sets one of the two
+        if os.environ.get(name):
+            return float(os.environ[name])
     if job.get("deadline_unix"):
         return float(job["deadline_unix"])
     return started + float(job.get("max_minutes", 60)) * 60
@@ -221,7 +222,7 @@ class Ctx:
 
     def prune_checkpoints(self, keep=None):
         """Delete all but the `keep` newest complete checkpoints (default `checkpoint.keep_on_host`)."""
-        keep = int(self.cfg["job.checkpoint_keep"] if keep is None else keep)
+        keep = int(nm_config.first(self.cfg, "job.checkpoint_keep", "catalog.checkpoint_keep") if keep is None else keep)
         done = self.checkpoints()
         for k in list(done)[:-keep] if keep > 0 else list(done):
             for n in done[k]:
@@ -238,6 +239,15 @@ class Ctx:
     def results(self):
         return list(self._results), list(self._ckpts)
 
+    def max_bytes(self):
+        """The largest result file: never above the runner's 64 MB chunk size."""
+        return min(int(self.cfg["orders.result_max_bytes"]), nm_orders.MAX_RESULT_BYTES)
+
+    @staticmethod
+    def encode(data):
+        """The bytes of a JSON result (NaN refused)."""
+        return json.dumps(data, allow_nan=False, separators=(",", ":"), default=_plain).encode()
+
     def _write_file(self, fname, data):
         path = os.path.join(self.out_dir, fname)
         tmp = f"{path}.tmp.{os.getpid()}"
@@ -249,9 +259,9 @@ class Ctx:
             elif isinstance(data, str):
                 fh.write(data.encode())
             else:
-                fh.write(json.dumps(data, allow_nan=False, separators=(",", ":"), default=_plain).encode())
+                fh.write(self.encode(data))
         size = os.path.getsize(tmp)
-        limit = min(int(self.cfg["orders.result_max_bytes"]), nm_orders.MAX_RESULT_BYTES)   # never above the runner's 64 MB chunk size
+        limit = self.max_bytes()
         if size > limit:
             os.remove(tmp)
             raise ValueError(f"{fname} would be {size} bytes, above {limit}; write it in parts")
@@ -407,14 +417,15 @@ def run_order(o, ctx, handlers, crashes):
         rec.update(status="done", results=ctx._results)
     except Exception:
         tb = traceback.format_exc()[-4000:]
-        if kind in ctx.cfg["job.restart_kinds"] and rec["restarts"] < int(ctx.cfg["job.max_restarts"]):
+        if kind in ctx.cfg["job.restart_kinds"] and rec["restarts"] < int(nm_config.first(ctx.cfg, "job.max_restarts", "catalog.max_restarts")):
             print(tb, flush=True)
             raise SystemExit(3)   # the supervisor restarts the worker, which reruns this order from its checkpoint
-        for r in ctx._results:   # a failed order leaves no results; its checkpoints stay
+        packs = [r for r in ctx._results if nm_orders.PACK_RE.match(r["name"])]
+        for r in ctx._results:   # a failed order leaves no results but its packs (whole units finished before the failure); its checkpoints stay
             p = os.path.join(ctx.out_dir, r["name"])
-            if os.path.exists(p):
+            if r not in packs and os.path.exists(p):
                 os.remove(p)
-        rec.update(status="failed", traceback=tb)
+        rec.update(status="failed", traceback=tb, results=packs)
     finally:
         ctx.order = None
     rec.update(seconds=round(time.time() - t0, 3), checkpoints=ctx._ckpts)
@@ -531,7 +542,7 @@ def serve():
         write_json(".nm_started.json", dict(t=time.time()))
     cfg = load_cfg()
     starts, max_starts = 0, int(cfg["job.max_worker_starts"])
-    max_restarts = int(cfg["job.max_restarts"])
+    max_restarts = int(nm_config.first(cfg, "job.max_restarts", "catalog.max_restarts"))
     while True:
         starts += 1
         rc = subprocess.call([sys.executable, os.path.abspath(__file__), "worker"], cwd=OUT)

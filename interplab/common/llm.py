@@ -1,10 +1,10 @@
-"""The one shared caller for direct Anthropic Messages API calls.
+"""The one shared caller for direct Anthropic Messages API calls (never the Batches API: ``interplab.common.no_batches``).
 
 Every direct caller in the repo builds on the parts here, so prices, retries, the spend cap and the call log are the
 same everywhere:
 
 - :data:`PRICES` and :func:`cost_usd`: one price table (USD per million tokens, list price) and cost from usage, with
-  the long-prompt rate and prompt-cache reads (0.1x) and writes (1.25x);
+  the long-prompt rate, prompt-cache reads (0.1x) and writes (1.25x) and the old Batches discount (0.5x);
 - :class:`Retry` and :func:`retry_call`: retries with backoff; each caller keeps its own policy (tries, waits, which
   errors are worth retrying), so moving to this module changes no caller's behavior;
 - :class:`RateGuard`: a sliding 60-second window over requests and tokens;
@@ -13,7 +13,7 @@ same everywhere:
   cache on disk (a restart repeats no paid call) and a JSONL call log with cost;
 - :class:`MockClient` and :func:`make_message`: a deterministic stand-in for ``anthropic.Anthropic`` in tests.
 
-The key is ``INTERPLAB_ANTHROPIC_KEY``, never ``ANTHROPIC_API_KEY``.
+The key is ``INTERPLAB_ANTHROPIC_KEY`` (or the older ``FACTORY_ANTHROPIC_KEY``), never ``ANTHROPIC_API_KEY``. Nothing here creates a batch.
 
     caller = Caller(log_path, cap_usd=2.0, cache_path=cache_path)
     reply = caller.ask(model, system, user, schema, max_tokens=2000)      # -> {"data": {...}, "cost_usd": ...}
@@ -30,6 +30,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+from interplab.common import env as cenv
+from interplab.common import no_batches
 from interplab.common.io import read_jsonl
 
 HAIKU = "claude-haiku-5-5"
@@ -40,6 +42,7 @@ PRICES = {
     HAIKU: {"in": 0.10, "out": 0.50, "in_long": 0.50, "out_long": 2.50, "long_above": 100_000},
     SONNET: {"in": 2.00, "out": 10.00},
 }
+BATCH_DISCOUNT = 0.5                                 # the Batches price; kept so old receipts can be re-priced
 CACHE_READ_FACTOR, CACHE_WRITE_FACTOR = 0.1, 1.25    # prompt-cache prices, times the input price (5-minute cache)
 
 
@@ -76,12 +79,14 @@ def price_for(model, tokens_in, prices=None):
     return p["in"], p["out"]
 
 
-def cost_usd(model, tokens_in, tokens_out, cache_read=0, cache_write=0, prices=None):
+def cost_usd(model, tokens_in, tokens_out, cache_read=0, cache_write=0, batch=False, prices=None,
+             batch_discount=BATCH_DISCOUNT):
     """USD for one reply from its usage. The long-prompt check counts all input tokens (plain, cache read, cache
-    written); cache reads cost 0.1x and cache writes 1.25x the input price."""
+    written); cache reads cost 0.1x and cache writes 1.25x the input price; ``batch`` applies ``batch_discount``."""
     pin, pout = price_for(model, tokens_in + cache_read + cache_write, prices)
-    return (tokens_in * pin + tokens_out * pout + cache_read * pin * CACHE_READ_FACTOR +
-            cache_write * pin * CACHE_WRITE_FACTOR) / 1e6
+    usd = (tokens_in * pin + tokens_out * pout + cache_read * pin * CACHE_READ_FACTOR +
+           cache_write * pin * CACHE_WRITE_FACTOR) / 1e6
+    return usd * batch_discount if batch else usd
 
 
 def usage_of(m):
@@ -92,10 +97,11 @@ def usage_of(m):
                 cache_write=int(getattr(u, "cache_creation_input_tokens", 0) or 0))
 
 
-def message_cost(model, m, prices=None):
+def message_cost(model, m, batch=False, prices=None, batch_discount=BATCH_DISCOUNT):
     """USD for one reply, from its usage (cache fields included)."""
     u = usage_of(m)
-    return cost_usd(model, u["tokens_in"], u["tokens_out"], u["cache_read"], u["cache_write"], prices=prices)
+    return cost_usd(model, u["tokens_in"], u["tokens_out"], u["cache_read"], u["cache_write"], batch=batch,
+                    prices=prices, batch_discount=batch_discount)
 
 
 # ------------------------------------------------------------------------------------------------- replies, requests
@@ -166,21 +172,46 @@ DEFAULT_API_BASE = "https://api.anthropic.com"
 
 
 def api_base():
-    """Where study calls go: the provider's own API, unless ``INTERPLAB_ANTHROPIC_BASE_URL`` names another address.
-    The base address is always passed to the client, so a variable that a coding agent's own tooling sets for itself
-    (``ANTHROPIC_BASE_URL``) never redirects a study's calls, and the study's key is never sent there."""
-    return os.environ.get("INTERPLAB_ANTHROPIC_BASE_URL") or DEFAULT_API_BASE
+    """Where study calls go: the provider's own API, unless ``INTERPLAB_ANTHROPIC_BASE_URL`` names another address."""
+    return cenv.get("ANTHROPIC_BASE_URL") or DEFAULT_API_BASE
+
+
+def credentials():
+    """The key and address of the client. With ``INTERPLAB_ANTHROPIC_KEY`` the address is always passed, so a variable that a coding
+    agent's own tooling sets for itself (``ANTHROPIC_BASE_URL``) never redirects a study's calls, and the study's key is never sent
+    there. With only the older ``FACTORY_ANTHROPIC_KEY`` the client picks its own address, as it always did."""
+    if "INTERPLAB_ANTHROPIC_KEY" not in os.environ and "FACTORY_ANTHROPIC_KEY" in os.environ:
+        return dict(api_key=os.environ["FACTORY_ANTHROPIC_KEY"])
+    return dict(api_key=os.environ["INTERPLAB_ANTHROPIC_KEY"], base_url=api_base())
 
 
 def real_client(timeout=None, max_retries=None):
-    """``anthropic.Anthropic`` on ``INTERPLAB_ANTHROPIC_KEY``. Sandbox only: never on a GPU host (no keys on GPU hosts)."""
+    """``anthropic.Anthropic`` on the study's key, whose Batches resource raises unless the user's by-name override is set.
+    Sandbox only: never on a GPU host (no keys on GPU hosts)."""
     import anthropic
     kw = {}
     if timeout is not None:
         kw["timeout"] = timeout
     if max_retries is not None:
         kw["max_retries"] = max_retries
-    return anthropic.Anthropic(api_key=os.environ["INTERPLAB_ANTHROPIC_KEY"], base_url=api_base(), **kw)
+    return ban_batches(anthropic.Anthropic(**credentials(), **kw))
+
+
+class _BannedBatches:
+    """Stands in for ``client.messages.batches``: any use raises ``BatchesBanned``."""
+
+    def __getattr__(self, name):
+        no_batches.check(f"anthropic client messages.batches.{name}")
+
+
+def ban_batches(client):
+    """Replace ``client.messages.batches`` with a stand-in that raises, unless the user's override is set."""
+    if not no_batches.allowed():
+        try:
+            client.messages.batches = _BannedBatches()
+        except AttributeError:   # a client whose messages resource does not take attributes
+            pass
+    return client
 
 
 # ------------------------------------------------------------------------------------------------------- retries
@@ -311,7 +342,7 @@ def run_pool(fn, items, workers):
 # --------------------------------------------------------------------------------------------------------- caller
 
 def default_cache_key(model, system, user, schema, max_tokens, tag, effort):
-    """The reply-cache key : sha256 of the call's arguments as sorted JSON."""
+    """The reply-cache key: sha256 of the call's arguments as sorted JSON."""
     return hashlib.sha256(json.dumps([model, system, user, schema, max_tokens, tag, effort],
                                      sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -381,8 +412,7 @@ class Caller:
     def client(self):
         if self._client is None:
             import anthropic
-            self._client = anthropic.Anthropic(api_key=os.environ["INTERPLAB_ANTHROPIC_KEY"], base_url=api_base(),
-                                               max_retries=0, timeout=self.timeout)
+            self._client = ban_batches(anthropic.Anthropic(**credentials(), max_retries=0, timeout=self.timeout))
         return self._client
 
     def cost(self, model, tokens_in, tokens_out, cache_read=0, cache_write=0):
@@ -516,7 +546,7 @@ class CachePricedClient:
     def __init__(self, inner, write_mult=CACHE_WRITE_FACTOR, read_mult=CACHE_READ_FACTOR):
         self.inner, self.write_mult, self.read_mult = inner, write_mult, read_mult
         self.usage_log = []
-        self.messages = type("M", (), {"create": self._create})()
+        self.messages = type("M", (), {"create": self._create, "batches": getattr(inner.messages, "batches", None)})()
 
     def _create(self, **params):
         m = self.inner.messages.create(**params)
@@ -554,7 +584,7 @@ class MockAPIError(RuntimeError):
 
 
 class MockClient:
-    """A deterministic stand-in for ``anthropic.Anthropic`` (``messages.create`` only).
+    """A deterministic stand-in for ``anthropic.Anthropic`` (``messages.create`` only; ``messages.batches`` raises).
 
     - ``calls``: every request as sent (deep copies), in order; ``n``: how many ``create`` calls arrived.
     - ``reply``: the answer: a string (the same text every time), or ``reply(params, n) -> str | dict | message``
@@ -574,7 +604,7 @@ class MockClient:
         self.stop_reason = stop_reason
         self._lock = threading.Lock()
         # ``messages.create`` calls ``self.create``, so a subclass can override ``create`` and call ``super().create``
-        self.messages = SimpleNamespace(create=lambda **params: self.create(**params))
+        self.messages = SimpleNamespace(create=lambda **params: self.create(**params), batches=_BannedBatches())
 
     def create(self, **params):
         with self._lock:

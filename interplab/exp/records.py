@@ -21,10 +21,12 @@ import glob
 import json
 import os
 
+from interplab.common import env as cenv
+from interplab.common import project
 from interplab.common import io as cio
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-STUDIES = os.environ.get("INTERPLAB_STUDIES") or os.path.join(REPO, "studies")
+REPO = project.current().root()
+STUDIES = cenv.get("STUDIES") or project.current().studies_dir()
 FORMAT_VERSION = 1      # saved record files carry it; readers accept files without it (older than this field)
 RAW_ROOT = os.path.join(REPO, "runs", "exp")
 
@@ -260,6 +262,9 @@ class StudyData:
     def scores(self, name):
         return {k: v.get("value") for k, v in self.raw.scores(name).items()}
 
+    def score_rows(self, name):
+        return self.raw.scores(name)
+
     def analysis(self):
         return self.record.analysis()
 
@@ -270,7 +275,7 @@ def raw_root_for(folder, sid):
     if meta.get("local"):
         p = meta["local"]
         return p if os.path.isabs(p) else os.path.join(REPO, p)
-    return os.path.join(os.environ.get("INTERPLAB_EXP_RAW") or RAW_ROOT, sid)
+    return os.path.join(cenv.get("EXP_RAW") or RAW_ROOT, sid)
 
 
 class Study:

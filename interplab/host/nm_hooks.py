@@ -529,6 +529,7 @@ class NeuronHooks:
         self.n_layers, self.n_neurons = int(cfg.num_hidden_layers), int(cfg.intermediate_size)
         self.n_heads = int(cfg.num_attention_heads)
         self.head_dim = int(getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads)
+        self.norms_differ = not hasattr(self.base.layers[0], "input_layernorm")          # not the Qwen layout: record and ablate only
         self._active = []
         self._handles = []
         self._offset = 0
@@ -547,6 +548,8 @@ class NeuronHooks:
         ``names`` (a subset of "gate", "value", "act") skips the others. Values are the same numbers as a full
         recording's columns; without both arguments nothing changes. Additive: ``into`` is a Recording (or a
         subclass that overrides ``_add``, e.g. to keep only a reduction of each activation) to fill instead of a new one."""
+        if rms and self.norms_differ:
+            raise ValueError("this model's layers have no input_layernorm: norm values are not recorded for it")
         layers = list(range(self.n_layers)) if layers is None else sorted(set(int(x) for x in layers))
         for x in layers:
             if not 0 <= x < self.n_layers:
@@ -706,8 +709,9 @@ class NeuronHooks:
         for i, layer in enumerate(self.base.layers):
             h.append(layer.register_forward_hook(self._resid_hook(i)))
             mlp, at = layer.mlp, layer.self_attn
-            h.append(layer.input_layernorm.register_forward_hook(self._norm_hook("rms_in", i)))
-            h.append(layer.post_attention_layernorm.register_forward_hook(self._norm_hook("rms_post", i)))
+            if not self.norms_differ:          # OLMo 3 norms the attention and MLP outputs instead: its norms are not these, so none are read
+                h.append(layer.input_layernorm.register_forward_hook(self._norm_hook("rms_in", i)))
+                h.append(layer.post_attention_layernorm.register_forward_hook(self._norm_hook("rms_post", i)))
             if hasattr(at, "q_norm"):
                 h.append(at.q_norm.register_forward_hook(self._norm_hook("rms_q", i)))
                 h.append(at.k_norm.register_forward_hook(self._norm_hook("rms_k", i)))

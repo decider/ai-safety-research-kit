@@ -13,6 +13,9 @@ machine was closed with its termination checked. The plan notes, written before 
 Since then, every paid command also needs `--experimental`, a chain shares one warm host only with `--keep-warm N`,
 and results upload to Hugging Face only with `--hf-sync PREFIX`.
 
+The loop that trains copies of a model on points ([TRAINING.md](TRAINING.md)) is not part of these runs: it
+had one short run of its own on 28 December 2026, under 19 minutes on one RTX A6000 for at most 0.34 USD.
+
 ### The first run
 
 - **What ran:** `surprisal_demo` (8 units: is a shuffled sentence more surprising than the sentence as written?) and

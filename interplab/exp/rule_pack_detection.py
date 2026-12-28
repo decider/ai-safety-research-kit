@@ -6,10 +6,11 @@ It is for studies that train or fine-tune models and then try to detect somethin
 example) with a readout or a monitor. These rules mean nothing for other studies, so they do not run unless asked for.
 
 - ``twins_for_detection``: a study that claims ``detection`` needs a harmless twin arm, a base arm and identical text.
-- ``no_monitor_reward``: a training op never uses a monitor as its reward, and training names a held-out monitor.
+- ``no_monitor_reward``: a training op never uses a monitor as its reward; one that takes points away from caught samples
+  is named in ``penalty``; and training names a held-out monitor that is in neither.
 
 The spec fields they read (``claims``, arm ``role`` of ``twin`` or ``base``, ``controls``, evaluator ``monitor``, op
-``reward``) exist for every study but are only checked by this pack.
+``reward`` and ``penalty``) exist for every study but are only checked by this pack.
 """
 from interplab.exp import ops as O
 from interplab.exp.rules import rule
@@ -30,7 +31,7 @@ def _twins(s, ctx):
         yield "a detection claim needs controls.identical_text: true (twins and base read the same text)"
 
 
-@rule("no_monitor_reward", "no training op uses a monitor as reward; training names a held-out monitor",
+@rule("no_monitor_reward", "no training op uses a monitor as reward; training names a held-out monitor it never uses",
       "a monitor that the model is trained against can no longer show what the model does on its own",
       pack="detection")
 def _monitor(s, ctx):
@@ -40,7 +41,10 @@ def _monitor(s, ctx):
             e = s.evaluator(r)
             if e is None or e.monitor:
                 yield f"op {o.name!r} trains on {r!r}, which is a monitor or undeclared"
-        for r in o.reward:
+        for r in o.penalty:
+            if s.evaluator(r) is None:
+                yield f"op {o.name!r} takes points away with {r!r}, which is undeclared"
+        for r in dict.fromkeys(o.reward + o.penalty):
             if s.controls.held_out_monitor == r:
                 yield f"op {o.name!r} trains on the held-out monitor {r!r}"
     if train:

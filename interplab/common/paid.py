@@ -9,6 +9,8 @@ tiny test model, which costs money and gives no result.
 """
 import os
 
+from interplab.common import env as cenv
+
 FLAG = "--experimental"
 
 REFUSAL = ("paid GPU routes are experimental, Lambda has no provider-side spending limit we could find, and a dead "
@@ -27,11 +29,14 @@ TEST_REFUSAL = ("INTERPLAB_TEST=1 is set, so a paid GPU would only run the tiny 
 
 def test_problem():
     """The refusal text under ``INTERPLAB_TEST=1`` (``interplab.common.design.is_test``), else None."""
-    return TEST_REFUSAL if os.environ.get("INTERPLAB_TEST") == "1" else None
+    return TEST_REFUSAL if cenv.on("TEST") else None
 
 
 def problem(experimental):
     """The refusal text for a paid route: a test run (``test_problem``), or ``experimental`` not set. None when it may go on."""
+    from interplab.common import project
+    if not project.current().strict:        # a project with its own approval steps
+        return None
     return test_problem() or (None if experimental else REFUSAL)
 
 
@@ -40,3 +45,9 @@ def require(experimental):
     msg = problem(experimental)
     if msg:
         raise SystemExit("refused: " + msg)
+
+
+def checked_flags():
+    """What a command that has passed the checks above hands to the command it starts."""
+    from interplab.common import project
+    return ["--allow-launch", "--experimental"] if project.current().strict else []

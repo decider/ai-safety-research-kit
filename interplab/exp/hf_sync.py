@@ -7,9 +7,10 @@ cache (``fetch_cached``), so ``Study.load`` still works and a loop over every ca
 
 - One batch goes up after each wave and after every ``--hf-sync-every`` (default 20) finished units: every file in
   ``results/<unit_id>/`` not yet uploaded (or changed since), to ``<PREFIX>/results/<unit_id>/<file>``, in one commit.
-- The batch is verified: each file must be listed in the repo with the local size before it counts as uploaded.
+- The batch is verified: each file must be listed with the local size, and in a strict project every non-JSON file is
+  also read back into one-file scratch space and checked against the local sha256.
 - ``<raw>/hf_sync.json`` is the manifest: repo, prefix and, per file, sha256, size, upload time, commit, ``verified`` and
-  ``evicted``. A file is evicted only after it is verified and the manifest holding its sha256 is written.
+  ``evicted``. A non-JSON file can be evicted once it is verified (strict: once its ``readback_sha256`` matches) and that is written to the manifest.
 - Uploads run in their own thread; the result handler only records the unit id. A failed upload is logged (never the
   token), counted in the manifest and retried every ``retry_s``; it never stops the run. ``close`` waits a bounded time.
 - Json files are never evicted (health checks and analysis read them); only non-json files are.
@@ -22,15 +23,19 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 import threading
 import time
 
+from interplab.common import env as cenv
 from interplab.common import io as cio
+from interplab.common import project
 from interplab.host import nm_orders
 
 MANIFEST = "hf_sync.json"
 DISK_MARGIN_GB = 2.0
 DEFAULT_EVERY = 20
+_MANIFEST_LOCK = threading.Lock()
 
 
 class HfStoreIO:
@@ -61,6 +66,15 @@ def is_big(name):
     return not name.endswith(".json")
 
 
+def _verified(rel, entry):
+    if not entry or entry.get("verified") is not True:
+        return False
+    if not is_big(rel) or not project.current().strict:
+        return True
+    sha = entry.get("sha256")
+    return isinstance(sha, str) and len(sha) == 64 and entry.get("readback_sha256") == sha
+
+
 def _redact(text):
     tok = os.environ.get("HF_TOKEN")
     text = str(text)
@@ -76,7 +90,7 @@ FETCH_FREE_GB = 1.0      # a fetch waits for eviction when the disk has less fre
 def fetch_free_gb():
     """The free-disk guard in GB: ``$INTERPLAB_MIN_FREE_GB`` when set, else ``FETCH_FREE_GB``. ``launch.fetch``,
     ``lambda_session.retrieve_final`` and ``ensure_free`` all read it here."""
-    return float(os.environ.get("INTERPLAB_MIN_FREE_GB") or FETCH_FREE_GB)
+    return float(cenv.get("MIN_FREE_GB") or FETCH_FREE_GB)
 TEMP_SUFFIXES = (".part", ".hfpart", ".tmp")
 
 
@@ -88,7 +102,7 @@ def is_temp(name):
 
 def cache_mb(default=None):
     """The read cache bound in MB: ``$INTERPLAB_EXP_CAPTURE_MB`` (``--capture-mb``), else the default 512."""
-    v = os.environ.get("INTERPLAB_EXP_CAPTURE_MB")
+    v = cenv.get("EXP_CAPTURE_MB")
     return float(v) if v not in (None, "") else (CACHE_MB_DEFAULT if default is None else float(default))
 
 
@@ -191,33 +205,38 @@ def release_cached(raw_root, path, budget_mb=None):
 # ------------------------------------------------------------------------------------------------ manifest repair
 def reconcile(raw_root, log=None):
     """Make every manifest ``evicted`` flag equal "the file is not present locally". Returns the number fixed."""
-    m = read_manifest(raw_root)
-    if not m:
-        return 0
-    fixed = 0
-    for rel, ent in m.get("files", {}).items():
-        gone = not os.path.exists(os.path.join(raw_root, rel))
-        if bool(ent.get("evicted")) != gone:
-            ent["evicted"] = gone
-            fixed += 1
-    if fixed:
-        cio.write_json(manifest_path(raw_root), m)
-        if log:
-            log(f"hf-sync: reconcile fixed {fixed} stale evicted flag(s)")
+    with _MANIFEST_LOCK:
+        m = read_manifest(raw_root)
+        if not m:
+            return 0
+        fixed = 0
+        for rel, ent in m.get("files", {}).items():
+            gone = not os.path.exists(os.path.join(raw_root, rel))
+            if bool(ent.get("evicted")) != gone:
+                ent["evicted"] = gone
+                fixed += 1
+        if fixed:
+            cio.write_json(manifest_path(raw_root), m)
+    if fixed and log:
+        log(f"hf-sync: reconcile fixed {fixed} stale evicted flag(s)")
     return fixed
 
 
 def evict_now(raw_root, log=print):
-    """Delete every local non-json file whose size and sha256 match a VERIFIED manifest entry, then reconcile the flags.
+    """Delete local non-JSON files whose size and sha256 match a readback-verified entry, then reconcile the flags.
     Unverified, unlisted or changed files stay. Returns dict(evicted, bytes_freed, kept_changed, flags_fixed)."""
     m = read_manifest(raw_root)
     out = dict(evicted=0, bytes_freed=0, kept_changed=0, flags_fixed=0)
     if not m:
         log("hf-sync: no manifest, nothing to evict")
         return out
+    kept_unconfirmed = 0
     for rel, ent in sorted(m.get("files", {}).items()):
         path = os.path.join(raw_root, rel)
-        if not (ent.get("verified") and is_big(rel) and os.path.exists(path)):
+        if not is_big(rel) or not os.path.exists(path):
+            continue
+        if not _verified(rel, ent):
+            kept_unconfirmed += 1
             continue
         if os.path.getsize(path) != ent["size"] or nm_orders.sha256_file(path) != ent["sha256"]:
             out["kept_changed"] += 1
@@ -229,6 +248,8 @@ def evict_now(raw_root, log=print):
     trim_cache(raw_root, 0)
     log(f"hf-sync: evict-now removed {out['evicted']} file(s), {out['bytes_freed'] / 1e6:.0f} MB freed, "
         f"{out['kept_changed']} changed file(s) kept, {out['flags_fixed']} flag(s) fixed")
+    if kept_unconfirmed:
+        log(f"hf-sync: kept {kept_unconfirmed} file(s) without verified readback; rerun HF sync to verify them")
     return out
 
 
@@ -354,7 +375,7 @@ class HfSync:
         out = self.summary()
         if out["pending_units"]:
             self.log(f"hf-sync: {out['pending_units']} unit(s) not uploaded yet (last error: {self.last_error}); "
-                     f"`python -m interplab.exp hf-sync SPEC --hf-sync {self.prefix}` retries")
+                     f"`python -m {project.current().package}.exp hf-sync SPEC --hf-sync {self.prefix}` retries")
         return out
 
     def summary(self):
@@ -388,7 +409,7 @@ class HfSync:
             return False             # not finished (the json lands last)
         for n in names:
             ent = self.m["files"].get(f"results/{uid}/{n}")
-            if not ent or not ent.get("verified"):
+            if not _verified(n, ent):
                 return True
         return False
 
@@ -411,9 +432,18 @@ class HfSync:
             if ok and self._pending - busy:
                 self._wake.set()                # more arrived while this batch was going up
 
-    def _write_manifest(self):
-        self.m["failures"] = self.failures
-        cio.write_json(manifest_path(self.root), self.m)
+    def _write_manifest(self, manifest=None):
+        proposed = dict(self.m if manifest is None else manifest, failures=self.failures)
+        with _MANIFEST_LOCK:
+            cio.write_json(manifest_path(self.root), proposed)
+            self.m = proposed
+
+    def _readback(self, remote, sha, size):
+        with tempfile.TemporaryDirectory(prefix=".hf-readback-", dir=self.root) as folder:
+            path = os.path.join(folder, "payload")
+            self.io.download(remote, path)
+            if os.path.getsize(path) != size or nm_orders.sha256_file(path) != sha:
+                raise RuntimeError(f"uploaded file readback size or sha256 mismatch: {remote}")
 
     def _sync(self, uids):
         """One batch. True when every file of ``uids`` is uploaded and verified; False after a failure (logged, counted)."""
@@ -429,7 +459,7 @@ class HfSync:
                         continue
                     sha = nm_orders.sha256_file(path)
                     ent = self.m["files"].get(rel)
-                    if ent and ent.get("verified") and ent["sha256"] == sha:
+                    if _verified(rel, ent) and ent["sha256"] == sha:
                         continue
                     todo.append((rel, path, sha, os.path.getsize(path)))
             if todo:
@@ -441,11 +471,16 @@ class HfSync:
                     raise RuntimeError(f"{len(bad)} uploaded file(s) not listed in the repo with the local size, "
                                        f"first {bad[0]}")
                 t = round(self.now(), 3)
+                checked = {}
                 for rel, _, sha, size in todo:
-                    self.m["files"][rel] = dict(sha256=sha, size=size, uploaded_at=t, commit=str(commit), verified=True,
-                                                evicted=False)
-                self.m["batches"].append(dict(at=t, units=len(uids), files=len(todo), commit=str(commit)))
-                self._write_manifest()           # the manifest holds the sha256 before any file is deleted
+                    entry = dict(sha256=sha, size=size, uploaded_at=t, commit=str(commit), verified=True, evicted=False)
+                    if is_big(rel) and project.current().strict:
+                        self._readback(f"{self.prefix}/{rel}", sha, size)
+                        entry["readback_sha256"] = sha
+                    checked[rel] = entry
+                batch = dict(at=t, units=len(uids), files=len(todo), commit=str(commit))
+                self._write_manifest(dict(self.m, files={**self.m["files"], **checked},
+                                          batches=[*self.m["batches"], batch]))
                 self.log(f"hf-sync: uploaded {len(todo)} file(s) of {len(uids)} unit(s) to {self.prefix}")
             if self.evict:
                 self._evict(uids)
@@ -468,7 +503,7 @@ class HfSync:
                 rel = f"results/{uid}/{name}"
                 ent = self.m["files"].get(rel)
                 path = os.path.join(self.root, rel)
-                if not (ent and ent.get("verified") and is_big(name) and os.path.exists(path)):
+                if not (is_big(name) and _verified(rel, ent) and os.path.exists(path)):
                     continue
                 if os.path.getsize(path) != ent["size"] or nm_orders.sha256_file(path) != ent["sha256"]:
                     continue                      # changed since the upload: keep it, it is uploaded again
@@ -500,29 +535,32 @@ def unit_sizes_mb(raw_root, uids=None):
 
 
 def disk_problem(free_bytes, units, unit_mb, unit_json_mb=0.0, *, evict=False, every=DEFAULT_EVERY,
-                 margin_gb=DISK_MARGIN_GB, total_mb=None):
+                 margin_gb=DISK_MARGIN_GB, total_mb=None, syncing=False):
     """A refusal message, or None. Needed space: the estimated output (``total_mb`` from a study hook, else ``units`` x
     ``unit_mb`` from the smoke receipt) plus ``margin_gb``. With ``evict`` the output need only fit between uploads:
-    two batches of npz plus every unit's json. No estimate (no size, no unit count): None (the caller warns)."""
+    two batches of npz plus every unit's json. A strict project reserves one extra unit for the readback.
+    No estimate (no size, no unit count): None (the caller warns)."""
     if total_mb is None:
         if not units or not unit_mb:
             return None
         total_mb = units * unit_mb
-    need_mb = total_mb + margin_gb * 1024
+    scratch_mb = (unit_mb or total_mb) if (syncing or evict) and project.current().strict else 0.0
+    need_mb = total_mb + scratch_mb + margin_gb * 1024
     covers = None
-    if evict:
-        covers = min(total_mb, 2 * every * unit_mb + units * unit_json_mb) + margin_gb * 1024
+    if evict and unit_mb and units is not None:    # no unit count or size (a study gave only output_mb): no eviction credit
+        covers = min(total_mb, 2 * every * unit_mb + units * unit_json_mb) + scratch_mb + margin_gb * 1024
     free_mb = free_bytes / 1e6
     if free_mb >= need_mb:
         return None
     if evict and covers is not None and free_mb >= covers:
         return None
+    extra = f" plus {scratch_mb:g} MB for readback" if scratch_mb else ""
     hint = (f" Even with eviction (--hf-sync without --keep-local) the disk must hold two batches ({2 * every} units, "
-            f"{covers / 1024:.1f} GB with the margin)."
+            f"{covers / 1024:.1f} GB with {'readback and ' if scratch_mb else ''}the margin)."
             if evict and covers is not None else
             " Free space, or set --hf-sync PREFIX (without --keep-local) so finished units leave the disk as they land.")
     return (f"not enough free disk: {free_mb / 1024:.1f} GB free, the study's output is estimated at "
-            f"{total_mb / 1024:.1f} GB plus a {margin_gb:g} GB margin = {need_mb / 1024:.1f} GB.{hint}")
+            f"{total_mb / 1024:.1f} GB{extra} plus a {margin_gb:g} GB margin = {need_mb / 1024:.1f} GB.{hint}")
 
 
 def free_bytes(path):

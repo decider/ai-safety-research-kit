@@ -41,7 +41,7 @@ without a message, so check the spelling there. These fields exist:
 | `hardware` | `{gpu_types {type: USD/h}, max_gpus, max_minutes, boot_minutes (25), work_minutes_estimate}` | Prices must be above 0. `max_gpus` is 1 up to the user's limit in `settings.json` (`max_gpu_instances`). |
 | `generation` | `{max_new_tokens, max_model_len, prompt_tokens, max_turns, max_tool_calls, pilot_longest_message_tokens}` | All integers. Caps for ops that write text. |
 | `seeds` | `{name: integer}` | `generation` seeds sampling; `units` seeds unit order and draws. |
-| `ops` | list of `{name, op, args, reads, reward}` | `op` is a registered op. `reads` names earlier ops. `reward` names graders a training op of your own optimizes (the kit has none built in). |
+| `ops` | list of `{name, op, args, reads, reward, penalty}` | `op` is a registered op. `reads` names earlier ops. `reward` names graders a training op of your own optimizes (the kit has none built in); `penalty` names monitors that take points away from caught samples. |
 | `evaluators`, `health` | `{name, kind, cap_usd, monitor, model, args}`; `{metric, max, min, after_units}` | Graders (see "Graders"); early-cancel checks (`after_units` defaults to 1). |
 | `models` | `{key: {repo, revision}}` | `models.run` is the model the GPU host loads. `revision` must be a 40-hex commit. A `gpu` spec with no `models.run` is not refused: the host loads its config's default model, and `validate` warns and names it. Always name the model. |
 | `controls`, `claims`, `rule_packs`, `parent` | `{identical_text, held_out_monitor}`; strings; strings; string | Controls and claims are read only by the optional `detection` rule pack. `rule_packs` turns optional rule packs on (default none, e.g. `["detection"]`). `parent` makes a follow-up. |
@@ -133,7 +133,7 @@ in `study.json`. The rules mean nothing for other studies.
 | Rule | Checks | Prevents |
 |---|---|---|
 | `twins_for_detection` | claim `detection` needs a `twin` arm, a `base` arm and `controls.identical_text` | "was fine-tuned" read as the thing you wanted to detect |
-| `no_monitor_reward` | a training op's `reward` is never a monitor; a held-out monitor is named | training against your own monitor |
+| `no_monitor_reward` | a training op's `reward` is never a monitor; a held-out monitor is named and is in neither `reward` nor `penalty` | training against every monitor you have |
 
 Nine rules can warn: `recovery_headroom`, `kind_fits_hardware`, `gen_cap_vs_pilot`, `window_fits_prompt`,
 `health_checks`, `ops_support_args`, `evaluators_registered` (a declared grader that no measure names),
@@ -179,7 +179,7 @@ refused, so units may carry labels in `args`.
 | Op | GPU | Required args | Other args | Returns |
 |---|---|---|---|---|
 | `echo` | no | none | any | `echo`: the args (plumbing checks) |
-| `generate` | yes | `prompts`, `max_new_tokens` | `temperature`, `n`, `enable_thinking` | `samples` (text, thinking, tokens, `cut`), `cut_at_cap` |
+| `generate` | yes | `prompts` or `prompt_ids`, and `max_new_tokens` | `temperature`, `n`, `enable_thinking`, `return_ids`, `prompt_ids_sha256` | `samples` (text, thinking, tokens, `cut`), `cut_at_cap` |
 | `agent_episode` | yes | `env`, `task`, `limits` | `temperature`, `enable_thinking` | `episode` (full transcript), `cut_at_cap` |
 | `api_agent_episode` | no | `model`, `env`, `task`, `limits` | `effort` | the same, from an API model; reports `cost_usd` |
 | `record` | yes | `texts` or `inputs` | `layers`, `neurons`, `reduce` (max, mean, last, none), `chunk_tokens`, `dtype` | JSON metadata and arrays |
@@ -188,10 +188,21 @@ refused, so units may carry labels in `args`.
 | `score_text` | yes | `texts`, `neurons` | none | peak activation per neuron per text |
 | `trace` | yes | `prompts`, `targets` | `foils`, `layers`, `rule` (gxa, relp), `top_k`, `save_full`, `enable_thinking` | per prompt: `objective`, `top` neurons, `layer_totals`, `edit_check`; arrays only with `save_full` |
 
+- Chat `generate` with `return_ids: true` requires a chat template and saves exact prompt and sampled IDs for each
+  turn, a SHA-256 digest and half-open offsets in the sampled IDs. For Qwen3-style single-token thinking tags,
+  `interplab.exp.analysis.decision_windows.record_input(sample, item_id)` builds a `record` input when the first
+  visible reply token begins the action. It includes the eight preceding tokens, up to 256 final thinking tokens
+  when present and up to eight final answer tokens. It returns `None` for cuts, missing boundaries or bad hashes.
+- To continue an exact token prefix, provide the flat `prompt_ids` list and its `prompt_ids_sha256`
+  (SHA-256 of the comma-separated integer IDs). Set `return_ids: true`, use one sample, and set a positive
+  `max_new_tokens` within the remaining context. This mode sends the supplied IDs directly to the model.
+  `sampled_ids`, text and offsets refer to the newly generated suffix. Choose and verify the prefix boundary
+  before the call to keep the reference answer outside the prefix.
 - Agent episodes: `env` is `file_workspace` or `code_sandbox`; `limits` is `{max_turns, max_tool_calls, max_new_tokens}`;
   `task` is `{prompt, files, tests, system}`. Code runs only in the jail (`host/nm_jail.py`: lowers risk, not a
   security boundary, Linux only). `api_agent_episode` needs `api_cap_usd` in the op's args (it counts in the worst
-  case) and `INTERPLAB_ANTHROPIC_KEY`.
+  case) and `INTERPLAB_ANTHROPIC_KEY`. To grade many programs at once on a machine where you are root, take
+  `host/nm_strict_jail.py`: it runs nothing unless the network is cut off and the user has no rights.
 - `record` keeps arrays `L<layer>` of shape [texts, neurons] (position 0 is left out), or `t<i>_L<layer>` per token
   with `reduce: none`; with `inputs` (token ids, sha256, spans) it keeps span means. Read them with `data.captures(unit_id)`.
 - `trace` asks which neurons push the next token toward a target. Per prompt (a string, or a list of chat messages

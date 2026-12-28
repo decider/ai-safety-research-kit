@@ -30,10 +30,11 @@ import time
 
 from interplab.infra import shared_host as SH
 from interplab.smoke import common
+from interplab.fixtures.echo import nm_echo
+from interplab.fixtures.shared import nm_shared_stub
 
-FIX = os.path.join(common.PKG, "fixtures")
-STUB = os.path.join(FIX, "shared", "nm_shared_stub.py")
-ECHO = os.path.join(FIX, "echo", "nm_echo.py")
+STUB = nm_shared_stub.__file__
+ECHO = nm_echo.__file__
 MODULES = ["nm_echo", "nm_shared_stub"]
 REPORT = {}
 

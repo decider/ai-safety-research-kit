@@ -155,7 +155,7 @@ def test_resume_refuses_code_with_a_key_or_a_interplab_import_and_sends_nothing(
         d.write_text(text)
         res = rig.pool.resume(str(tmp_path / name))
         err = str(res["errors"])
-        assert res["ok"] is False and "refused: nothing was uploaded" in err and rig.pool.held(), (name, res)
+        assert res["ok"] is False and "refused, nothing was uploaded" in err and rig.pool.held(), (name, res)
         assert secret not in err                                           # the value is never echoed
         assert sorted(host.jlist()) == before                               # nothing uploaded, no reload asked for
     assert "holds the value of HF_TOKEN" in str(rig.pool.workers["w01"]._apply_resume(str(tmp_path / "leak")))
@@ -180,14 +180,14 @@ def test_resume_scans_the_bytes_it_sends_not_the_file_on_disk(tmp_path, monkeypa
     leaky.write_text(FIXED + f"\nNOTE = {secret!r}\n")
     real, swaps = GP.resume_code_problems, []
 
-    def swap_then_scan(adapter, files, env=None):
+    def swap_then_scan(adapter, files):
         leaky.write_text(FIXED)                                            # the disk now holds a clean file
         swaps.append([name for name, _ in files])
-        return real(adapter, files, env)
+        return real(adapter, files)
     monkeypatch.setattr(GP, "resume_code_problems", swap_then_scan)
     res = rig.pool.resume(str(tmp_path / "swap"))
     assert swaps and res["ok"] is False and rig.pool.held(), res
-    assert "refused: nothing was uploaded" in str(res["errors"]) and secret not in json.dumps(res)
+    assert "refused, nothing was uploaded" in str(res["errors"]) and secret not in json.dumps(res)
     assert any("holds the value of HF_TOKEN" in line for lines in res["problems"].values() for line in lines)
     assert sorted(host.jlist()) == before                                  # nothing uploaded, no reload asked for
     for name in host.jlist():
@@ -199,17 +199,17 @@ def test_resume_scans_the_bytes_it_sends_not_the_file_on_disk(tmp_path, monkeypa
     t.join(10)
 
 
-def test_resume_code_problems_reads_only_the_bytes_given(tmp_path):
+def test_resume_code_problems_reads_only_the_bytes_given(monkeypatch):
     """No file is opened: a name and its bytes are all the checks see."""
-    env = {"HF_TOKEN": "hf-value-for-the-bytes-test-0123"}
+    monkeypatch.setenv("HF_TOKEN", "hf-value-for-the-bytes-test-0123")
     adapter = object()                                                     # no host config: the kit's own lists
-    clean = GP.resume_code_problems(adapter, [("nm_x.py", b"X = 1\n")], env)
+    clean = GP.resume_code_problems(adapter, [("nm_x.py", b"X = 1\n")])
     assert clean == []
     got = GP.resume_code_problems(adapter, [("nm_x.py", b"X = 'hf-value-for-the-bytes-test-0123'\n"),
                                             ("nm_y.py", b"from interplab.common import io\n"),
-                                            ("notes.txt", b"import interplab  # not Python: only the key scan\n")], env)
+                                            ("notes.txt", b"import interplab  # not Python: only the key scan\n")])
     assert got == ["nm_x.py: holds the value of HF_TOKEN", "nm_y.py:1: imports from interplab.common"], got
-    assert "does not parse" in GP.resume_code_problems(adapter, [("nm_z.py", b"def (:\n")], env)[0]
+    assert "does not parse" in GP.resume_code_problems(adapter, [("nm_z.py", b"def (:\n")])[0]
 
 
 def test_a_hold_that_times_out_closes_and_terminates_and_writes_the_receipt(tmp_path):

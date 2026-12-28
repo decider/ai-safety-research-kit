@@ -5,8 +5,7 @@
 - smoke_config(): the repo config with test values and the tiny model's pins.
 - StandInCtx: the job context for calling a handler directly, without nm_job.py.
 - LocalHost: a GPU host emulated on a directory. It offers jput, jget and jlist as the Jupyter contents API does, and
-  refuses, as the Jupyter proxy does, to let the sandbox replace or delete a file the job wrote (AGENTS.md,
-  "Operating habits"). It records every put, so a test can check that the sandbox sent only new files. start() runs
+  refuses, as the Jupyter proxy does, to let the sandbox replace or delete a file the job wrote. It records every put, so a test can check that the sandbox sent only new files. start() runs
   `python nm_job.py serve` in the directory; kill() stops it by exact PID; finish() runs `runner.py finish`.
 - build_job_dir(): the job dir exactly as `python -m interplab.core.launch start` lays it out (runner.py, spec.json,
   the --file files flat), plus the effective config and job.json.
@@ -22,24 +21,25 @@ import sys
 import threading
 import time
 
-from interplab.core.job_util import copy_runner
+from interplab.common import project
+from interplab.core.job_util import copy_runner, shipped
 from interplab.host.nm_ids import new_run_id
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)              # the interplab package folder
-ROOT = os.path.dirname(PKG)
-HOST_DIR = os.path.join(PKG, "host")
-CONFIG_PATH = os.path.join(PKG, "config", "host_config.json")
+_own = project.current().extra("places")
+ROOT, NEURONS, HOST_DIR = _own() if _own else (os.path.dirname(PKG), PKG, os.path.join(PKG, "host"))      # the project's root, its folder and its host files
+CONFIG_PATH = project.current().hook("host_config")()
 TINY = {"repo": "trl-internal-testing/tiny-Qwen3ForCausalLM", "rev": "25bb9b8963688237e94750f6f3e48f1947d3c7a3"}
 TINY_KEY = "tiny-qwen3forcausallm@25bb9b8"
-CREDENTIAL_VARS = ("INTERPLAB_ANTHROPIC_KEY", "ANTHROPIC_API_KEY", "HF_TOKEN", "LAMBDA_CLOUD_API",
+CREDENTIAL_VARS = ("INTERPLAB_ANTHROPIC_KEY", "FACTORY_ANTHROPIC_KEY", "ANTHROPIC_API_KEY", "HF_TOKEN", "LAMBDA_CLOUD_API",
                    "LAMBDA_CLOUD_SSH_PASSPHRASE", "OPEN_API_KEY", "GH_TOKEN", "GITHUB_TOKEN")
 
 
 def run_env(extra=None):
     """The environment of every smoke subprocess: test mode, offline, one thread, no credentials."""
     env = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARS}
-    env.update(INTERPLAB_TEST="1", HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1")
+    env.update({project.current().env("TEST"): "1"}, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1")
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):   # another agent shares the CPUs
         env.setdefault(k, "1")
     env.update(extra or {})
@@ -50,7 +50,7 @@ def run_rules():
     """Apply the run rules to this process (test mode, offline, one thread) and drop credentials from its environment."""
     for k in CREDENTIAL_VARS:
         os.environ.pop(k, None)
-    os.environ.update(INTERPLAB_TEST="1", HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
+    os.environ.update({project.current().env("TEST"): "1"}, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
 
@@ -77,21 +77,20 @@ def work_dir(path, fresh=True):
 
 # ------------------------------------------------------------------------------------------------------ job dir
 def host_files(extra=()):
-    """The host files a job ships: every .py in interplab/host except __init__.py, plus `extra`."""
-    fs = sorted(os.path.join(HOST_DIR, f) for f in os.listdir(HOST_DIR) if f.endswith(".py") and f != "__init__.py")
-    return fs + list(extra)
+    """The host files a job ships, as the project's profile lists them, plus `extra`."""
+    return list(project.current().hook("host_files")()) + list(extra)
 
 
 def build_job_dir(job, cfg, run_id, files=(), job_extra=None, spec=None):
     """Lay out a job dir as `interplab.core.launch start` does: runner.py, spec.json and each --file flat by base name;
-    plus host_config.json (the effective config) and job.json."""
+    plus the effective config, under the name of the project's own and job.json."""
     os.makedirs(job, exist_ok=True)
     copy_runner(job)
     with open(os.path.join(job, "spec.json"), "w") as fh:
         json.dump(spec or {"name": "nm_smoke"}, fh)
     for f in list(files) or host_files():
-        shutil.copy(f, job)
-    cfg.write(os.path.join(job, "host_config.json"))
+        shutil.copy(shipped(f), job)
+    cfg.write(os.path.join(job, os.path.basename(CONFIG_PATH)))
     with open(os.path.join(job, "job.json"), "w") as fh:
         json.dump(dict(run_id=run_id, **(job_extra or {})), fh)
     return job

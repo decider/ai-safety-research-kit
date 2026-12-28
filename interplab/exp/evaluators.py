@@ -82,6 +82,8 @@ class LLMJudge:
     max_tokens, effort. The Caller is built by the experiment with the evaluator's cap and the study's call log."""
 
     def __init__(self, use, caller):
+        if getattr(use, "batch", False) or str(use.args.get("api", "")).lower() == "batches":
+            raise ValueError("LLM judges use direct calls only, never the Batches API")
         self.use, self.caller = use, caller
         a = use.args
         self.system = a.get("system", "Grade the text from 1 (not at all) to 10 (fully) for the behavior described.")

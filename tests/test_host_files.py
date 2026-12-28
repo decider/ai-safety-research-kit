@@ -37,10 +37,12 @@ def test_host_file_rules(path):
             assert not (KEY_WORDS.search(node.value) and node.value.isupper()), (path.name, node.value)
     # environment reads: only the smoke-test switch and the launch's deadline are allowed (never a key)
     for m in re.finditer(r"os\.(?:environ(?:\.get)?|getenv)\(?\[?\s*['\"]([A-Z_]+)['\"]", src):
-        assert m.group(1) in ("INTERPLAB_TEST", "INTERPLAB_DEADLINE_UNIX"), (path.name, m.group(1))
+        assert m.group(1) in ("INTERPLAB_TEST", "FACTORY_TEST", "INTERPLAB_DEADLINE_UNIX"), (path.name, m.group(1))     # FACTORY_TEST: the older name of the same switch
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
             continue                                                     # docstring
+        if isinstance(node, ast.Expr) and ast.unparse(node.value).startswith("_add_project_ops("):
+            continue                                                     # the project's own ops join the table
         if isinstance(node, ast.If):
             test = ast.get_source_segment(src, node.test)
             assert test in ("__package__", "__name__ == \"__main__\"", "__name__ == '__main__'"), (path.name, test)

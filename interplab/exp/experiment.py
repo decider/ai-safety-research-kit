@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import threading
 import time
 
 from interplab.common import io as cio
+from interplab.common import env as cenv
+from interplab.common import project
 from interplab.common.seeds import rng
 from interplab.exp import ops as O
 from interplab.exp import rules as R
@@ -60,6 +63,7 @@ def bar_met(bar, value):
 
 SMOKE_FOLDERS = ("smoke", "smoke_empty", "smoke_pool_local")      # a smoke test's own folders in a study's raw store
 SMOKE_UNFINISHED = R.SMOKE_UNFINISHED                              # the receipt's error while a smoke run is going
+
 
 class Experiment:
     #: units the smoke run takes from the first wave
@@ -125,7 +129,7 @@ class Experiment:
         cache in the raw store, so a restart repeats no paid call. None when the spec has no API cap: then nothing in
         the study may call a paid API."""
         cap = self.spec.api_caps_usd()
-        if cap <= 0:
+        if cap <= 0 or not project.current().strict:      # elsewhere a study builds its own caller
             return None
         from interplab.common import llm as CL
         return CL.Caller(self.raw.path("api_calls.jsonl"), cap, cache_path=self.raw.path("api_cache.jsonl"))
@@ -133,7 +137,7 @@ class Experiment:
     def api_caller(self):
         """The caller every judge and API episode of this study uses. Under ``INTERPLAB_TEST=1`` (the tiny model,
         emulated hosts) it is the smoke run's mock, so a test-mode run never spends; otherwise the capped real one."""
-        if self.caller is None:
+        if self.caller is None and project.current().strict:
             from interplab.common.design import is_test
             self.caller = self.smoke_caller(self.raw) if is_test() and self.spec.api_caps_usd() > 0 else self.default_caller()
         return self.caller
@@ -141,11 +145,11 @@ class Experiment:
     def api_key_problems(self):
         """A study with an API cap needs the judge's key before a real run starts, not at its first result."""
         from interplab.common.design import is_test
-        if self.spec.api_caps_usd() <= 0 or is_test():
+        if self.spec.api_caps_usd() <= 0 or is_test() or not project.current().strict:
             return []
         if self.caller is not None and getattr(self.caller, "_client", None) is not None:
             return []                      # a caller that brings its own client (a test's mock)
-        if not os.environ.get("INTERPLAB_ANTHROPIC_KEY"):
+        if not cenv.get("ANTHROPIC_KEY"):
             return [R.Problem("api_key", "this study has an LLM judge or an API op, and INTERPLAB_ANTHROPIC_KEY is not set",
                               "a paid GPU run whose first result cannot be graded")]
         return []
@@ -191,7 +195,7 @@ class Experiment:
     def missing_lock_problems(self):
         """A study that already holds data but has no ``lock.json`` may not launch. ``lock()`` would write a fresh
         lock from today's spec, so a changed bar, cap or arm would look as if it had always been the plan."""
-        if self.record.lock():
+        if self.record.lock() or not project.current().strict:
             return []
         have = self.earlier_data()
         if not have:
@@ -200,7 +204,7 @@ class Experiment:
         return [R.Problem("lock_missing", "this study holds data from an earlier run (" + ", ".join(have) + ") but "
                           "lock.json is missing, so the plan it ran under cannot be checked. Restore lock.json from git "
                           f"(git checkout -- {os.path.relpath(self.record.path('lock.json'))}) if it was deleted. If "
-                          f"the data is a test run, move it aside: python -m interplab.exp clear-test {spec}. "
+                          f"the data is a test run, move it aside: python -m {project.current().package}.exp clear-test {spec}. "
                           "Otherwise give the new run a fresh study id: copy only study.json, study.py and the op files to a new "
                           "folder and set a new id in study.json (copying the whole folder also copies receipts and "
                           "results, and the new id is refused the same way)",
@@ -220,13 +224,13 @@ class Experiment:
         on top of a real run would mix test results into real ones. Either is refused here."""
         mode = mode or run_mode()
         have = {m for m in self.stored_modes().values() if m}
-        if not have or have == {mode}:
+        if not have or have == {mode} or not project.current().strict:
             return []
         spec = os.path.relpath(self.record.path("study.json"))
         if mode == "real":
             return [R.Problem("run_mode", "this study already holds a test run (INTERPLAB_TEST=1: the tiny test model and "
                               "mock API replies). A real run would count those units as done and analyze test data. "
-                              f"Move the test run aside first: python -m interplab.exp clear-test {spec}",
+                              f"Move the test run aside first: python -m {project.current().package}.exp clear-test {spec}",
                               "a paid study that reuses test-model results without saying so")]
         return [R.Problem("run_mode", "this study already holds a real run. A test run (INTERPLAB_TEST=1) would mix "
                           "test-model results into it. Use `smoke` for a free check, or copy the study folder to a new "
@@ -261,7 +265,7 @@ class Experiment:
         warm = cio.read_json(self.raw.path(WarmHost.DOC), default=None, missing_ok=True)
         if warm and warm.get("kept") and not warm.get("released"):
             raise SpecError([R.Problem("run_mode", "a warm host of this study may still be up: close it first "
-                                       "(python -m interplab.exp warm release --all), then clear the test run",
+                                       f"(python -m {project.current().package}.exp warm release --all), then clear the test run",
                                        "a host left running with its folder moved away")])
         dest = self.raw.root.rstrip(os.sep) + ".test-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         os.makedirs(os.path.join(dest, "record"))
@@ -272,12 +276,11 @@ class Experiment:
         return dest
 
     def host_run_pin(self):
-        """(pin key, pin) of the model a real host loads: the default host config plus ``host_overrides()``, without
-        the test relaxations. None when the config cannot be read (the launch reports that itself)."""
-        from interplab.common.hostcfg import build_cfg
+        """(pin key, pin) of the model a real host loads: the host config plus ``host_overrides()``, without the
+        test relaxations. None when the config cannot be read (the launch reports that itself)."""
         from interplab.host import nm_config
         try:
-            cfg = build_cfg([O.HOST_MODULE], self.host_overrides(), test=False)
+            cfg = project.current().hook("build_cfg")([O.HOST_MODULE], self.host_overrides(), test=False)
             key = nm_config.val(cfg, "model.run")
             return key, dict(nm_config.val(cfg, key))
         except Exception:   # noqa: BLE001
@@ -302,7 +305,7 @@ class Experiment:
                 if not m.evaluator:
                     continue
                 use = self.spec.evaluator(m.evaluator)
-                self._evals[use.name] = make_evaluator(use, caller=self.api_caller() if use.kind == "llm_judge" else None,
+                self._evals[use.name] = make_evaluator(use, caller=self.api_caller() if use.kind == "llm_judge" else self.caller,
                                                        fn=self.rule_fns.get(use.name))
         return self._evals
 
@@ -459,6 +462,8 @@ class Experiment:
             if reason is None and cap and spent >= cap:
                 reason = f"spend {spent:.2f} USD reached cap_usd {cap:.2f}"
             if reason and state["reason"] is None:
+                if getattr(reason, "hold_minutes", 0) > 0:
+                    self._clear_hold_requests(raw)    # before the pool can hold or any line says so (``_hold``)
                 state["reason"] = reason
                 self.log(f"cancelling: {reason}")
                 self._event(raw, "cancel", reason=reason)
@@ -576,7 +581,7 @@ class Experiment:
         cfg = self.hf_sync_cfg or {}
         free = (self.disk_free_bytes or (lambda: H.free_bytes(self.raw.root)))()
         msg = H.disk_problem(free, units, rec.get("unit_mb"), rec.get("unit_json_mb", 0.0), evict=bool(cfg.get("evict")),
-                             every=cfg.get("every") or H.DEFAULT_EVERY, total_mb=self.output_mb())
+                             every=cfg.get("every") or H.DEFAULT_EVERY, total_mb=self.output_mb(), syncing=bool(cfg))
         if msg:
             return [R.Problem("disk", msg)]
         if self.output_mb() is None and not (units and rec.get("unit_mb")) and self.spec.kind == "gpu":
@@ -592,9 +597,26 @@ class Experiment:
     def _failed_result(res):
         return bool(res) and (res.get("status") == "error" or (res.get("episode") or {}).get("end") == "error")
 
+    HOLD_REQUESTS = ("RESUME", "RELEASE")
+
+    @classmethod
+    def _clear_hold_requests(cls, raw):
+        """Remove old ``RESUME`` and ``RELEASE`` requests. The run calls this when it decides to hold, before the
+        ``cancelling`` line, the pool's ``GPUs held`` line, ``HELD.json`` or ``HOST HELD``, so a request written after
+        any of them is kept for ``_hold_wait``. An old ``RESUME_RESULT`` stays until the next ``RESUME`` is taken, so a
+        ``resume`` command still waiting for its answer gets it even if the resumed run fails again at once. (A
+        sweep after the ``HOST HELD`` line could delete a resume or release written at once, and the hold would then
+        wait out its time on a billed GPU.)"""
+        for name in cls.HOLD_REQUESTS:
+            try:
+                os.remove(raw.path(name))
+            except OSError:
+                pass
+
     def _hold(self, raw, compute, doc):
         """The hold, made hard to miss: ``HELD.json`` in the raw folder and a row in the held registry (``warm status``
-        lists it) for as long as the hold lasts, then the wait (``_hold_wait``). True when resumed."""
+        lists it) for as long as the hold lasts, then the wait (``_hold_wait``). True when resumed. Old requests were
+        cleared when the hold was decided (``_clear_hold_requests``); nothing here deletes one."""
         from interplab.exp import warm as Wm
         entry = Wm.held_entry(raw.root, self.spec.id if hasattr(self, "spec") else None, doc, self.spec_path)
         try:
@@ -614,18 +636,14 @@ class Experiment:
     def _hold_wait(self, raw, compute, doc):
         """The pool is holding its GPUs after a failed health check: print how to go on, then wait for ``RESUME`` (a
         fresh checkout's code goes to the host, then the pending units run), ``RELEASE`` (close at once) or the hold's
-        end. True when resumed."""
+        end. Old requests were removed when the hold was decided, so any request seen here was written for this hold.
+        True when resumed."""
         until = time.strftime("%H:%M:%S UTC", time.gmtime(doc["until"]))
-        cmd = f"python -m interplab.exp {{}} {self.spec_path}"
+        cmd = f"python -m {project.current().package}.exp {{}} {self.spec_path}"
         self.log(f"HOST HELD until {until} ({doc['minutes']:g} min, {doc['hourly_usd']:.2f} USD/h, "
                  f"{len(doc['requeued'])} failed units reopened): fix the code, then "
                  f"`{cmd.format('resume')} --code-dir <fresh checkout>` or `{cmd.format('release')}` to close it now")
         self._event(raw, "hold", until=doc["until"], hourly_usd=doc["hourly_usd"], reason=doc["reason"])
-        for name in ("RESUME", "RELEASE", "RESUME_RESULT"):
-            try:
-                os.remove(raw.path(name))
-            except OSError:
-                pass
         while True:
             if os.path.exists(raw.path("RELEASE")):
                 compute.release("released by the user")
@@ -634,6 +652,10 @@ class Experiment:
             if os.path.exists(raw.path("RESUME")):
                 req = cio.read_json(raw.path("RESUME"), {}, missing_ok=True) or {}
                 os.remove(raw.path("RESUME"))
+                try:
+                    os.remove(raw.path("RESUME_RESULT"))      # an old answer must not pass for this one while it runs
+                except OSError:
+                    pass
                 res = compute.resume(req.get("code_dir") or ".")
                 cio.write_json(raw.path("RESUME_RESULT"), res)
                 if res["ok"]:
@@ -658,18 +680,19 @@ class Experiment:
         return self.problems("validate")
 
     def host_config(self):
-        """The host config of this study: the default host config plus ``host_overrides()``; under ``INTERPLAB_TEST=1``
+        """The host config of this study: the project's host config plus ``host_overrides()``; under ``INTERPLAB_TEST=1``
         the test values and the tiny model."""
-        from interplab.common.hostcfg import build_cfg
-        return build_cfg([O.HOST_MODULE], self.host_overrides())
+        return project.current().hook("build_cfg")([O.HOST_MODULE], self.host_overrides())
 
     def host_overrides(self):
-        """What this study changes in the default host config: the model (the spec's ``models.run``, written once, in
-        the spec), the hardware (the spec's GPU types and worst-case price), its own op modules, and last the Study's
-        ``config_overrides`` (which win; a Study that sets ``model.run`` there chooses the model itself)."""
-        over = {}
-        run = self.spec.models.get("run")
-        if run is not None:
+        """What this study changes in the project's host config: its ``config_overrides``, the spec's GPU types and worst-case price, and its own op modules.
+        In a strict project also the model: the spec's ``models.run``, written once, in the spec; there ``config_overrides`` win over all of it. Elsewhere the
+        Study names its model itself (``model.run``), and the rule ``host_model_matches_spec`` compares the two."""
+        own, over = dict(getattr(self, "config_overrides", {}) or {}), {}
+        strict, run = project.current().strict, self.spec.models.get("run")
+        if not strict:
+            over.update(own)
+        elif run is not None:
             over["model.study"] = dict(repo=run.repo, revision=run.revision, tokenizer_revision=run.revision)
             over["model.run"] = "model.study"
         if self.spec.hardware.gpu_types:
@@ -677,7 +700,8 @@ class Experiment:
                          "host.hourly_usd": self.spec.hardware.worst_hourly_usd})
         if self.op_files:
             over["exp.op_modules"] = [O.module_name(p) for p in self.op_paths()]
-        over.update(dict(getattr(self, "config_overrides", {}) or {}))
+        if strict:
+            over.update(own)
         return over
 
     def smoke_pool_local(self, units, raw=None, compute=None):
@@ -698,6 +722,7 @@ class Experiment:
             comp = compute or make_compute(self.spec, "pool-local", raw, cfg=self.host_config(), caller=self.caller,
                                            pool_over=getattr(self, "pool_overrides", None), max_gpus=1,
                                            before_order=getattr(self, "before_order", None),
+                                           extra_files=getattr(self, "extra_host_files", ()),
                                            op_files=self.op_paths(), local_ops=self.local_ops())
             res = self._execute(raw, comp, lambda data: [] if data.sent() else [dict(u) for u in one.values()],
                                 max_waves=1, cap_usd=0)
@@ -718,9 +743,11 @@ class Experiment:
                                              at=_now(), n_units=0,
                                              problems=[], error=SMOKE_UNFINISHED))
 
-    def smoke(self, compute=None, pool_local=False, host_pass_skipped=False):
+    host_pass_skipped = False
+
+    def smoke(self, compute=None, pool_local=False):
         """A CPU run of the first ``smoke_units_n`` units through the local backend, then ``analyze``. Writes the
-        smoke receipt that ``run`` requires for this exact spec hash. ``host_pass_skipped`` (the command's
+        smoke receipt that ``run`` requires for this exact spec hash. ``self.host_pass_skipped`` (the command's
         ``--no-pool-local``): the receipt says that the pass through the real host code was skipped on purpose, and
         a run on a rented GPU then refuses it (rule ``smoke_passed``)."""
         import shutil
@@ -733,7 +760,8 @@ class Experiment:
         raw = RawStore(self.raw.path("smoke"))
         first = {}
         real_caller, real_evals = self.caller, self._evals
-        self.caller, self._evals = self.smoke_caller(raw), None      # a smoke run never calls a paid API
+        if project.current().strict:
+            self.caller, self._evals = self.smoke_caller(raw), None      # a smoke run never calls a paid API
 
         def plan(data):
             if data.sent():
@@ -744,7 +772,7 @@ class Experiment:
         problems = [str(p) for p in R.errors(self.problems("validate", test_model_ok=True))]
         out, err = None, None
         try:
-            api = getattr(self, "smoke_api", None) or ApiCompute(self.caller, self.local_ops())
+            api = getattr(self, "smoke_api", None) or (ApiCompute(self.caller, self.local_ops()) if project.current().strict or self.local_ops() else None)
             out = self._execute(raw, compute or LocalCompute(api=api, op_files=self.op_paths()), plan,
                                 max_waves=1, cap_usd=0)
             data = StudyData(self.record, raw, self.spec)
@@ -762,13 +790,14 @@ class Experiment:
                 pl = self.smoke_pool_local(gpu_units)
                 if not pl["ok"]:
                     err = f"pool-local smoke failed: {pl['error']}"
-        self.caller, self._evals = real_caller, real_evals
+        if project.current().strict:
+            self.caller, self._evals = real_caller, real_evals
         passed = not problems and err is None and (out or {}).get("done", 0) > 0
         rec = dict(spec_hash=spec_hash(self.spec), code_hash=self.code_hash(), passed=passed, at=_now(), n_units=first.get("n", 0),
                    problems=problems, error=err)
         if pl is not None:
             rec["pool_local"] = pl
-        elif host_pass_skipped and self.spec.kind == "gpu":
+        elif self.host_pass_skipped and self.spec.kind == "gpu":
             rec["host_pass_skipped"] = True
         from interplab.exp.hf_sync import unit_sizes_mb
         mb, jmb = unit_sizes_mb(raw.root)
@@ -825,7 +854,8 @@ class Experiment:
         if disk:
             raise SpecError(disk)
         self.lock(amend)
-        self.mark_run_mode()
+        if project.current().strict:
+            self.mark_run_mode()
         compute = compute or self.compute
         if compute is None:
             raise ValueError("run needs a compute backend (interplab.exp.compute.make_compute)")
@@ -904,6 +934,8 @@ class Experiment:
         primary measure), so it must be the plan that was locked: a spec edited after data exists, with no amendment in
         ``lock.json``, would give a verdict that no reader can tell was changed. A study with data but no lock cannot be
         checked at all. A fresh study with no data and no lock is fine (nothing was locked yet)."""
+        if not project.current().strict:
+            return []
         lock = self.record.lock()
         spec = os.path.relpath(self.record.path("study.json"))
         if not lock:
@@ -924,6 +956,17 @@ class Experiment:
                           "only units that have no result yet), then analyze again",
                           "changing the bar or primary measure after seeing data")]
 
+    def plan_warnings(self, data):
+        """Ways today's spec may not be the plan the data was collected under: a locked field edited with no amendment,
+        or data with no lock. A warning only, so finished studies still analyze; a verdict that carries one needs a look."""
+        lock = self.record.lock()
+        if not lock:
+            return ["lock.json is missing but the study holds results: the plan they ran under cannot be checked"] if data.done() else []
+        if lock.get("locked_hash") == locked_hash(self.spec):
+            return []
+        return ["a locked field of study.json (question, primary measure, bar, stop rule, caps, arms, seeds, generation caps) "
+                "differs from lock.json with no amendment on record: the verdict below uses the changed plan"]
+
     def do_analyze(self):
         """The confirmatory analysis: the study's ``analyze`` over the loader, plus the bar on the primary measure.
         Refuses (``SpecError``) when the spec no longer matches ``lock.json`` (``analysis_problems``)."""
@@ -931,6 +974,9 @@ class Experiment:
         if bad:
             raise SpecError(bad)
         data = self.data()
+        warnings = self.plan_warnings(data)
+        for w in warnings:
+            print(f"WARNING {self.spec.id}: {w}", file=sys.stderr)
         res = dict(self.analyze(data))
         prim = self.spec.primary[0].name if self.spec.primary else None
         value = (res.get("measures") or {}).get(prim)
@@ -948,6 +994,8 @@ class Experiment:
         if warning:
             res["warning"] = warning
             self.log("warning: " + warning)
+        if warnings:
+            res["plan_warnings"] = warnings
         self.record.write_analysis(res)
         return res
 
@@ -1001,8 +1049,8 @@ class Experiment:
             raise SpecError(bad)
         a = self.record.analysis()
         ran, _ = self.ran_code_hash()
-        if (not a or a.get("spec_hash") != spec_hash(self.spec) or a.get("code_hash") != self.code_hash()
-                or a.get("run_code_hash") != ran):
+        if not a or (project.current().strict and (a.get("spec_hash") != spec_hash(self.spec) or a.get("code_hash") != self.code_hash()
+                                                   or a.get("run_code_hash") != ran)):
             a = self.do_analyze()        # scored under another spec, other study code or another smoke: score again
         s = self.spec
         p = a["primary"]
@@ -1016,6 +1064,8 @@ class Experiment:
                       "check the plumbing. They are not results."]
         if a.get("cancelled"):
             lines.append(f"The run stopped early: {a['cancelled']}.")
+        if a.get("ended_early"):
+            lines.append(f"The study ended the run early and gives no verdict: {a['ended_early']}.")
         lines += ["", "TODO: one or two plain sentences on what this answers.", "", "## Setup", "",
                   f"Question: {s.question}", "", f"Arms: {', '.join(f'{x.name} ({x.role})' for x in s.arms)}.",
                   f"Cap {s.cap_usd:.2f} USD; worst case {s.worst_case_usd():.2f} USD; spec "

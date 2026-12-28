@@ -103,6 +103,7 @@ setting, with its default, is in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
   refuse a prompt (section 14).
 - [docs/ACCOUNTS.md](docs/ACCOUNTS.md): set up the accounts, and every variable.
 - [docs/GPU.md](docs/GPU.md): the GPU pool, warm machines and rescuing a session.
+- [docs/TRAINING.md](docs/TRAINING.md): train copies of a model on points that a check gives.
 - [docs/COSTS.md](docs/COSTS.md) and [docs/LEDGER.md](docs/LEDGER.md): what a run costs and how the budget is held.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the study framework, for adding a study or an operation.
 - [docs/STATUS.md](docs/STATUS.md) and [docs/LIMITS.md](docs/LIMITS.md): what has been tested, and the limits.

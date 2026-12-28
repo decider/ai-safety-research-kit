@@ -5,6 +5,7 @@ Toy hosts and a fake HF store (a folder): no GPU, no network, no money. The warm
 """
 import json
 import os
+from pathlib import Path
 import threading
 import time
 
@@ -149,6 +150,111 @@ def test_unverified_uploads_are_never_evicted(tmp_path):
     assert os.path.exists(raw.path("results", "u000", npz))
 
 
+@pytest.mark.parametrize("failure", ["corrupt", "interrupted"])
+def test_readback_failure_keeps_the_source_and_cleans_scratch(tmp_path, failure):
+    class BrokenReadback(FakeHF):
+        def upload(self, pairs, message):
+            commit = super().upload(pairs, message)
+            if failure == "corrupt":
+                capture = next(dst for _, dst in pairs if H.is_big(dst))
+                remote = Path(self.root, capture)
+                data = remote.read_bytes()
+                remote.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                assert remote.stat().st_size == len(data)
+            return commit
+
+        def download(self, path, dest):
+            if failure == "interrupted":
+                Path(dest).write_bytes(b"partial")
+                raise OSError("readback interrupted")
+            return super().download(path, dest)
+
+    raw, hf = RawStore(str(tmp_path / "raw")), BrokenReadback(tmp_path / "hf")
+    put_unit(raw, "u000")
+    capture = next(Path(raw.root, "results", "u000").glob("*.npz"))
+    data = capture.read_bytes()
+    sync = H.HfSync(raw.root, "p", evict=True, io=hf, log=quiet)
+    assert sync._sync(["u000"]) is False
+    assert ("sha256 mismatch" if failure == "corrupt" else "interrupted") in sync.last_error
+    assert sync.m["files"] == H.read_manifest(raw.root)["files"] == {}
+    assert H.evict_now(raw.root, quiet)["evicted"] == 0
+    assert capture.read_bytes() == data
+    assert not list(Path(raw.root).glob(".hf-readback-*"))
+    assert not Path(raw.root, H.CACHE_DIR).exists()
+
+
+def test_manifest_write_failure_cannot_publish_readback_or_allow_eviction(tmp_path, monkeypatch):
+    raw, hf = RawStore(str(tmp_path / "raw")), FakeHF(tmp_path / "hf")
+    put_unit(raw, "u000")
+    capture = next(Path(raw.root, "results", "u000").glob("*.npz"))
+    sync = H.HfSync(raw.root, "p", evict=True, io=hf, log=quiet)
+    real_write = cio.write_json
+
+    def reject_new_proof(path, obj, *args, **kwargs):
+        if path == H.manifest_path(raw.root) and obj["files"]:
+            raise OSError("manifest unwritable")
+        return real_write(path, obj, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(cio, "write_json", reject_new_proof)
+        assert sync._sync(["u000"]) is False
+        assert "manifest unwritable" in sync.last_error
+        assert sync.m["files"] == H.read_manifest(raw.root)["files"] == {}
+        sync._evict(["u000"])
+        assert H.evict_now(raw.root, quiet)["evicted"] == 0 and capture.exists()
+        assert not list(Path(raw.root).glob(".hf-readback-*"))
+
+    assert sync._sync(["u000"]) is True
+    assert len(hf.commits) == 2 and not capture.exists()
+
+
+def test_batch_readback_uses_one_temporary_file_at_a_time_and_leaves_json_local(tmp_path):
+    class ObservedReadback(FakeHF):
+        def __init__(self, root):
+            super().__init__(root)
+            self.paths = []
+
+        def download(self, path, dest):
+            scratch = Path(dest).parent
+            assert list(scratch.parent.glob(".hf-readback-*")) == [scratch]
+            assert not list(scratch.iterdir())
+            assert H.is_big(path)
+            self.paths.append(path)
+            return super().download(path, dest)
+
+    raw, hf = RawStore(str(tmp_path / "raw")), ObservedReadback(tmp_path / "hf")
+    for uid in ("u000", "u001", "u002"):
+        put_unit(raw, uid)
+    sync = H.HfSync(raw.root, "p", evict=True, io=hf, log=quiet)
+    assert sync._sync(["u000", "u001", "u002"]) is True
+    assert len(hf.commits) == 1 and len(hf.paths) == 3
+    for rel, entry in H.read_manifest(raw.root)["files"].items():
+        if H.is_big(rel):
+            assert entry["readback_sha256"] == entry["sha256"] and entry["evicted"]
+            assert not Path(raw.path(rel)).exists()
+        else:
+            assert "readback_sha256" not in entry and Path(raw.path(rel)).exists()
+    assert not list(Path(raw.root).glob(".hf-readback-*"))
+    assert not Path(raw.root, H.CACHE_DIR).exists()
+
+
+def test_legacy_local_capture_needs_new_readback_before_any_eviction(tmp_path):
+    raw, hf = synced_store(tmp_path, n=1, evict=False)
+    legacy = H.read_manifest(raw.root)
+    rel = next(rel for rel in legacy["files"] if H.is_big(rel))
+    del legacy["files"][rel]["readback_sha256"]
+    cio.write_json(H.manifest_path(raw.root), legacy)
+    capture = Path(raw.path(rel))
+    sync = H.HfSync(raw.root, legacy["prefix"], evict=True, io=hf, log=quiet)
+    sync._evict(["u000"])
+    assert H.evict_now(raw.root, quiet)["evicted"] == 0
+    with pytest.raises(H.DiskLow):
+        H.ensure_free(raw.root, 1, wait_s=0, free=lambda: 0, log=quiet)
+    assert capture.exists() and sync._uncovered("u000")
+    assert sync._sync(["u000"]) is True
+    assert hf.commits[-1] == [f"{legacy['prefix']}/{rel}"] and not capture.exists()
+
+
 def test_eviction_keeps_json_and_capture_is_fetched_back_with_a_sha_check(tmp_path):
     raw, hf = RawStore(str(tmp_path / "raw")), FakeHF(tmp_path / "hf")
     put_unit(raw, "u000")
@@ -159,6 +265,10 @@ def test_eviction_keeps_json_and_capture_is_fetched_back_with_a_sha_check(tmp_pa
     d = raw.path("results", "u000")
     assert out["evicted"] == 1 and sorted(os.listdir(d)) == [f for f in os.listdir(d) if f.endswith(".json")]
     assert raw.result("u000")["status"] == "ok"           # the json stays: health checks and analysis read it offline
+    manifest = H.read_manifest(raw.root)
+    rel = next(rel for rel in manifest["files"] if H.is_big(rel))
+    del manifest["files"][rel]["readback_sha256"]         # a legacy archive is still readable with the SHA check
+    cio.write_json(H.manifest_path(raw.root), manifest)
     raw.hf_io = hf
     got = raw.capture("u000")["x"]                         # fetched on demand, into the cache, never into results/
     assert np.array_equal(got, before) and not [f for f in os.listdir(d) if f.endswith(".npz")]
@@ -253,6 +363,16 @@ def test_disk_problem_refuses_below_estimate_plus_two_gb_unless_eviction_covers_
     assert msg and "Even with eviction" in msg and "--hf-evict" not in msg
     assert H.disk_problem(GB, None, None) is None            # no estimate: skipped (the caller warns)
     assert H.disk_problem(GB, 1, 1.0, total_mb=10_000) is not None   # a study hook's total wins
+
+
+def test_disk_check_reserves_one_readback_only_for_sync():
+    mb = 1_000_000
+    assert H.disk_problem(100 * mb, 10, 10, margin_gb=0) is None
+    assert "readback" in H.disk_problem(100 * mb, 10, 10, margin_gb=0, syncing=True)
+    assert H.disk_problem(110 * mb, 10, 10, margin_gb=0, syncing=True) is None
+    assert H.disk_problem(49 * mb, 10, 10, margin_gb=0, evict=True, every=2)
+    assert H.disk_problem(50 * mb, 10, 10, margin_gb=0, evict=True, every=2) is None
+    assert H.disk_problem(150 * mb, None, None, total_mb=100, evict=True, margin_gb=0)
 
 
 def test_run_refuses_to_launch_on_a_full_disk_and_names_the_numbers(tmp_path, toy_op):

@@ -41,7 +41,7 @@ design anything. Never print the value of a key.
   ([ARCHITECTURE](docs/ARCHITECTURE.md)). Read it before you add a study, op or grader.
 - `interplab/infra/`: the GPU work pool, cloud session, transport, warm hosts and storage ([GPU guide](docs/GPU.md)).
 - `interplab/core/`: launcher and host-side runner. `interplab/common/`: API caller, stats, files, settings, progress.
-- `interplab/host/`: the files that run on the GPU machine (flat; names keep the old `nm_` prefix).
+- `interplab/host/`: the files that run on the GPU machine (flat; names keep the old `nm_` prefix, except the four files of the loops that learn from points, which ship by path without it).
 - `interplab/ledger/`: the budget ledger as code. `interplab/smoke/`, `interplab/fixtures/`: emulated hosts for tests.
 - `studies/<id>/`: one folder per study: `study.json` (the spec) and `study.py` (the class). The record lands beside
   them: `lock.json`, `smoke_receipt.json`, `results/`, `receipts/`, `RESULTS.md`.
@@ -78,8 +78,9 @@ Off by default. A study that trains models and then tries to detect something in
 - **Controls before belief.** A detection claim needs a harmless twin arm (same generator, recipe and data size), the
   base model as an arm, and identical text for both (`controls.identical_text`). Without a twin, "was fine-tuned" looks
   like the thing you wanted to detect.
-- **Never train against your own monitor.** No monitor is a reward or a training penalty, and training names a
-  held-out monitor that the model never interacted with (`controls.held_out_monitor`).
+- **Keep one monitor that training never touches.** No monitor is a positive reward. One may take points away from
+  caught samples (the op's `penalty`), and training always names a second, held-out monitor that never shapes it
+  (`controls.held_out_monitor`): a penalty can teach a model to hide.
 
 ## How a step runs
 

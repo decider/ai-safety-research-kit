@@ -19,12 +19,12 @@ import threading
 import time
 import traceback
 
-from interplab.infra.gpu_pool import PoolAdapter, part_for
+from interplab.infra.gpu_pool import Pool, PoolAdapter, part_for
 from interplab.host import nm_job, nm_orders
+from interplab.fixtures.pool import nm_pool_toy
 from interplab.infra import backends
 
-FIXTURE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures", "pool",
-                       "nm_pool_toy.py")
+FIXTURE = nm_pool_toy.__file__
 
 
 class ToyAdapter(PoolAdapter):
@@ -289,9 +289,90 @@ class ToyBackend:
         return dict(seconds=secs, cost_usd=secs / 3600 * self.hourly_usd, host=self.name)
 
 
+class DeadSession:
+    """A host the provider calls active that never serves: its transport never answers and it is not alive (a boot lost)."""
+
+    def __init__(self, info):
+        self.info = info
+        self.host = None
+
+        class Transport:
+            def jlist(self):
+                raise OSError("jupyter never came up")
+        self.transport = Transport()
+
+    def alive(self):
+        return False
+
+    def local_dirs(self):
+        return []
+
+
+class FirstLost(ToyBackend):
+    """Launch requests number ``lost_first`` and below give a dead host; later ones give a working toy host. ``posts`` counts the
+    requests (one per ``open``, the call that would POST), so a test can say how many instances a run asked for."""
+
+    def __init__(self, *a, lost_first=1, **kw):
+        super().__init__(*a, **kw)
+        self.posts, self.lost_first = 0, lost_first
+
+    def open(self, run_id, max_minutes):
+        self.posts += 1
+        if self.posts <= self.lost_first:
+            return DeadSession(self.session_info(run_id))
+        return super().open(run_id, max_minutes)
+
+    def attach(self, st):
+        info = st.get("session") or {}
+        if info.get("run_id") in self.HOSTS:
+            return super().attach(st)
+        return DeadSession(info)
+
+    def close(self, session, timeout=30):
+        if isinstance(session, DeadSession):
+            return dict(seconds=1.0, cost_usd=0.0, host=self.name)
+        return super().close(session, timeout)
+
+
+def run_with_lost_boot(work, kw, *, lost_first=1, n_units=6, hold=True, seconds=60.0, **override):
+    """Run a real ``Pool(**kw)`` (a launcher's own keyword arguments) on toy hosts whose first ``lost_first`` launch requests give a dead
+    host, and return ``(pool, backend, summary)``. Only the pace is replaced (tick, poll, status), never a limit. A pool that holds open
+    is released once every unit is done, so a run with spare launches ends too. Fails (``AssertionError``) when the pool does not end."""
+    work = os.path.abspath(work)
+    os.makedirs(work, exist_ok=True)
+    adapter = ToyAdapter(minutes=0.05, sleep_s=0.01)
+    backend = FirstLost(adapter.cfg(), os.path.join(work, "sessions"), CapacityGate([0] * 8, wait_s=0.2), hourly_usd=2.0, max_minutes=30,
+                        lost_first=lost_first)
+    units = os.path.join(work, "units.jsonl")
+    with open(units, "w") as fh:
+        for i in range(n_units):
+            fh.write(json.dumps(dict(unit_id=f"u{i:02d}")) + "\n")
+    pool_kw = dict(kw)
+    pool_kw.update(tick_s=0.02, open_poll_s=0.01, status_every_s=0.1, net_wait_s=0.01, index_wait_s=2.0, log=lambda *a: None)
+    pool_kw.update(override)
+    pool = Pool(os.path.join(work, "pool"), adapter, lambda wid: backend, hold=hold, **pool_kw)
+    out = {}
+
+    def go():
+        try:
+            out["summary"] = pool.run(units)
+        except BaseException as e:   # noqa: BLE001
+            out["error"] = repr(e)
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    deadline = time.time() + seconds
+    while t.is_alive() and time.time() < deadline:
+        if hold and pool.queue.counts()["done"] == n_units:
+            pool.release_hold()
+        t.join(0.05)
+    assert not t.is_alive(), "the pool did not end: it is waiting, not ending"
+    assert "error" not in out, out["error"]
+    return pool, backend, out["summary"]
+
+
 def count_fn(box):
     """An ``instance_count`` for tests: reads an int from ``box[0]``."""
     return lambda: box[0]
 
 
-__all__ = ["ToyAdapter", "ToyHost", "ToyBackend", "CapacityGate", "FIXTURE", "count_fn"]
+__all__ = ["ToyAdapter", "ToyHost", "ToyBackend", "CapacityGate", "FIXTURE", "count_fn", "DeadSession", "FirstLost", "run_with_lost_boot"]

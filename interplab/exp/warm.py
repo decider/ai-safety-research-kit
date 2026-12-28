@@ -1,7 +1,7 @@
-"""Keep-warm (off unless ``run --keep-warm MINUTES``): the rule, the registry of live warm hosts, and ``warm status``.
+"""Keep-warm by default: the default rule, the registry of live warm hosts, and ``warm status``.
 
-With ``--keep-warm``, a study on ``--backend lambda`` with one GPU leaves its host up idle after a normal end
-(``compute.WarmHost``). This module records each such host in one file (``runs/exp/WARM_REGISTRY.json``, or ``$INTERPLAB_EXP_WARM_REGISTRY``), so the
+A study on ``--backend lambda`` with one GPU leaves its host up idle after a normal end (``compute.WarmHost``). This
+module records each such host in one file (``runs/exp/WARM_REGISTRY.json``, or ``$INTERPLAB_EXP_WARM_REGISTRY``), so the
 next ``run`` can find it and attach, and ``warm status`` / ``warm release`` can list and close it. An entry is written
 when a host is left up, and removed by ``release``, by a close, or when the host is found gone. The host's own idle stop
 and deadline stay the real limits; the registry only remembers where the host is.
@@ -13,9 +13,12 @@ import fcntl
 import os
 import time
 
+from interplab.common import env as cenv
 from interplab.common import io as cio
+from interplab.common import project
 from interplab.exp.records import RAW_ROOT
 
+DEFAULT_MINUTES = 30.0
 #: A host needs this many minutes beyond the study's ``--max-minutes`` before a study attaches to it.
 ATTACH_MARGIN_MIN = 2.0
 #: A host is never held within this many seconds of its deadline (``WarmHost.leave``).
@@ -23,7 +26,7 @@ DEADLINE_MARGIN_S = 120.0
 
 
 def registry_path():
-    return os.environ.get("INTERPLAB_EXP_WARM_REGISTRY") or os.path.join(RAW_ROOT, "WARM_REGISTRY.json")
+    return cenv.get("EXP_WARM_REGISTRY") or os.path.join(RAW_ROOT, "WARM_REGISTRY.json")
 
 
 @contextlib.contextmanager
@@ -44,7 +47,7 @@ def read(path=None):
 
 
 def _write(entries, path):
-    cio.write_json(path, dict(hosts=entries, note="live warm GPU hosts; `python -m interplab.exp warm status`"))
+    cio.write_json(path, dict(hosts=entries, note=f"live warm GPU hosts; `python -m {project.current().package}.exp warm status`"))
 
 
 def register(entry, path=None):
@@ -64,7 +67,28 @@ def unregister(dir, path=None):
         keep = [e for e in rows if e.get("dir") != os.path.abspath(dir)]
         if len(keep) != len(rows):
             _write(keep, path)
+    if len(keep) != len(rows):
+        _board_gone([e for e in rows if e.get("dir") == os.path.abspath(dir)])
     return len(keep) != len(rows)
+
+
+def _board_gone(entries):
+    """With a GPU board configured (``INTERPLAB_GPU_BOARD``): the host left the registry (released, closed, handed over),
+    so drop its instance entry and withdraw any open offer. Does nothing without the board; never raises."""
+    try:
+        GB, GH = project.current().extra("gpu_board"), project.current().extra("gpu_handoff")
+        if GB is None:
+            return
+        for e in entries:
+            GH.stop_watcher(e["dir"])          # by exact PID; a no-op when there is none or it is this process
+        if not GB.enabled():
+            return
+        board = GB.board_or_none()
+        for e in entries:
+            if board is not None and e.get("instance_id"):
+                board.release(instance_id=e["instance_id"], why="warm host left the registry")
+    except Exception as e:   # noqa: BLE001  the board must never break a release
+        print(f"gpu board: not updated on release ({type(e).__name__})")
 
 
 def entry_for(host, doc, raw_root, study_id, kind):
@@ -119,8 +143,8 @@ def end_line(doc, hourly_usd=None):
         return f"warm host: closed ({doc.get('closed_because') or 'closed'})"
     after = "after a study failure" if doc.get("kept_after") == "study_failure" else "after a normal end"
     return (f"warm host: STILL UP {after}, idle up to {doc['minutes']:g} min, worst case {doc['worst_hold_usd']:.2f} USD idle. "
-            f"Fix and rerun: `python -m interplab.exp run SPEC` (pass --keep-warm to attach to it). Close it: "
-            f"`python -m interplab.exp warm release --all`")
+            f"Fix and rerun: `python -m {project.current().package}.exp run SPEC` ({'pass --keep-warm to attach to it' if project.current().strict else 'it attaches by itself'}). Close it: "
+            f"`python -m {project.current().package}.exp warm release --all`")
 
 
 def worst_idle_usd(minutes, hourly_usd):
@@ -195,13 +219,24 @@ def pick(need_minutes, kind="lambda", host_factory=None, now=time.time, path=Non
 
 
 def resolve_keep_warm(backend, kind, max_gpus, keep_warm, no_keep_warm, hold_on_fail, shared_host, log=print):
-    """The keep-warm minutes of a run. Keep-warm is off unless the user asks: ``--keep-warm MINUTES`` turns it on and is
-    never second-guessed here (a bad explicit combination is refused where it always was). ``--no-keep-warm`` is the
-    default now and does nothing more; it stays so that older command lines still work. The other arguments are kept
-    for callers; no default depends on them any more."""
-    if no_keep_warm or keep_warm is None:
+    """The keep-warm minutes of a run. Explicit flags win and are never second-guessed here (a bad explicit combination
+    is refused where it always was). The default, ``DEFAULT_MINUTES``, applies only to a gpu study on ``--backend lambda``
+    with one GPU, no ``--shared-host`` and no ``--hold-on-fail``; anything else defaults to off, with no error. A strict project keeps nothing unless asked."""
+    if no_keep_warm or (keep_warm is None and project.current().strict):
         return 0.0
-    return max(float(keep_warm), 0.0)
+    if keep_warm is not None:
+        return max(float(keep_warm), 0.0)
+    if backend != "lambda" or kind != "gpu":
+        return 0.0
+    if int(max_gpus or 0) != 1:
+        log("keep-warm: off by default with more than one GPU (--keep-warm needs --max-gpus 1)")
+        return 0.0
+    if shared_host:
+        return 0.0
+    if hold_on_fail:
+        log("keep-warm: off because --hold-on-fail was given")
+        return 0.0
+    return DEFAULT_MINUTES
 
 
 # -- hosts held after a failed health check (``run --hold-on-fail``): easy to miss, so they are listed too
@@ -209,7 +244,7 @@ HELD_FILE = "HELD.json"       # in the study's raw folder while the hold lasts
 
 
 def held_registry_path():
-    return os.environ.get("INTERPLAB_EXP_HELD_REGISTRY") or os.path.join(RAW_ROOT, "HELD_REGISTRY.json")
+    return cenv.get("EXP_HELD_REGISTRY") or os.path.join(RAW_ROOT, "HELD_REGISTRY.json")
 
 
 def held_read(path=None):
@@ -221,7 +256,7 @@ def held_register(entry, path=None):
     path = path or held_registry_path()
     with _locked(path):
         rows = [e for e in held_read(path) if e.get("raw_root") != entry["raw_root"]] + [entry]
-        cio.write_json(path, dict(held=rows, note="GPU hosts held after a failed health check; `python -m interplab.exp warm status`"))
+        cio.write_json(path, dict(held=rows, note=f"GPU hosts held after a failed health check; `python -m {project.current().package}.exp warm status`"))
 
 
 def held_clear(raw_root, path=None):
@@ -231,7 +266,7 @@ def held_clear(raw_root, path=None):
         rows = held_read(path)
         keep = [e for e in rows if e.get("raw_root") != raw_root]
         if len(keep) != len(rows):
-            cio.write_json(path, dict(held=keep, note="GPU hosts held after a failed health check; `python -m interplab.exp warm status`"))
+            cio.write_json(path, dict(held=keep, note=f"GPU hosts held after a failed health check; `python -m {project.current().package}.exp warm status`"))
     return len(keep) != len(rows)
 
 
@@ -239,7 +274,7 @@ def held_entry(raw_root, study, doc, spec_path):
     """The row for one hold: ``doc`` is the pool's hold document (``reason``, ``until``, ``since``, ``hourly_usd``, ``instances``)."""
     return dict(raw_root=raw_root, study=study, reason=doc.get("reason"), instances=list(doc.get("instances") or []), since=doc.get("since"),
                 until=doc.get("until"), hourly_usd=doc.get("hourly_usd"),
-                release=f"python -m interplab.exp release {spec_path}", resume=f"python -m interplab.exp resume {spec_path} --code-dir <fresh checkout>")
+                release=f"python -m {project.current().package}.exp release {spec_path}", resume=f"python -m {project.current().package}.exp resume {spec_path} --code-dir <fresh checkout>")
 
 
 def held_text(rows, now=time.time):
