@@ -1,7 +1,8 @@
-# interplab
+# InterpLab: Safety Research Kit
 
-**Run interpretability studies on open models from a simple request.** Ask a question such as "which neurons make
-Qwen3 refuse this prompt?", set a budget, and your coding agent (Claude Code or Codex) does the rest with this kit:
+**Open-source research infrastructure for AI safety, model evaluation, and interpretability.** InterpLab started as a
+kit for mechanistic interpretability experiments and has grown into a broader research toolkit. It helps a researcher
+and their coding agent (Claude Code or Codex) plan, run, evaluate, and document studies on open-weight models:
 
 - **Plans the study.** It writes the design down and locks it before any data exists, so the answer cannot be tuned
   after the fact. It prices the worst case and waits for your yes before it spends anything.
@@ -14,13 +15,17 @@ Qwen3 refuse this prompt?", set a budget, and your coding agent (Claude Code or 
   GPU the next study reuses the machine that is already up.
 - **Writes up what it found,** null results included, and records what it cost.
 
-The aim is to take the busywork out of interpretability research, so someone new to the field can run real studies on
-their own.
+The aim is to reduce the engineering overhead of rigorous AI safety research. The same study infrastructure supports
+several complementary kinds of research:
 
-**What is inside:** neuron tools for Qwen3 models (record, switch off, boost and trace which neurons matter), the study
-loop and its checks, a budget ledger, the GPU pool on Lambda Cloud, and the rules and skills your agent follows. It is
-not a general interpretability library: [TransformerLens] and [nnsight] cover far more models and methods. interplab
-adds the whole study loop, run by an agent.
+- **Interpretability:** neuron-level analysis tools for Qwen3 models.
+- **Model evaluation and monitoring:** reusable evaluation and scoring infrastructure, with controls and held-out checks.
+- **Experimental training:** components for studying how training affects model behavior and monitor performance. This is early-stage tooling; see [docs/TRAINING.md](docs/TRAINING.md) for validation and limits.
+- **Research operations:** study planning, budget accounting, reproducible model selection, GPU provisioning, and result reporting.
+
+InterpLab is not a general-purpose interpretability library: [TransformerLens] and [nnsight] cover far more models and
+methods. It provides a shared study workflow around these research areas. The public kit contains reusable tooling, not
+all task environments or private experiment records. The Python package and repository remain `interplab`.
 
 [TransformerLens]: https://pypi.org/project/transformer-lens/
 [nnsight]: https://pypi.org/project/nnsight/
@@ -67,7 +72,7 @@ setting, with its default, is in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
 
 ## Who it is for
 
-- One person who does interpretability research on open models and works with a coding agent.
+- Individual AI safety, evaluation, and interpretability researchers working with open-weight models and a coding agent.
 - Studies of any size that fit on single-GPU machines: the pool spreads the work over as many machines as you allow
   (`max_gpu_instances`, default 2, at most 64), so more GPUs finish sooner.
 
@@ -93,8 +98,7 @@ setting, with its default, is in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
   ```
 
   If a run was going, give the same `run` command again: it re-attaches and finishes. See [docs/GPU.md](docs/GPU.md).
-- **Tested on** Python 3.12 on Linux, with three small paid runs on one GPU type. Windows is not supported.
-  [docs/STATUS.md](docs/STATUS.md) says what has been tested and what has not.
+- **Tested on** Python 3.12 on Linux. The interpretability workflow has had three small paid runs; the public training components have had one short toy-task GPU trial. Windows is not supported. See [docs/STATUS.md](docs/STATUS.md) and [docs/TRAINING.md](docs/TRAINING.md) for what has and has not been validated.
 
 ## More
 
