@@ -23,10 +23,8 @@ and Codex.
 - **Reproducibility and reporting.** Pin model revisions, record seeds and code hashes, retain transcripts and scores,
   collect raw results and optional checksum-verified storage, and generate reports that include null results and costs.
 
-The underlying infrastructure was used in roughly **85 logged GPU pool runs and 67 locked studies**, including
-one study distributed across three rented GPUs and up to four GPUs running concurrently on one account. These are
-records from the original research code, not independent benchmarks of the public release. The public kit itself
-has completed three small paid study runs. See [validation history](docs/STATUS.md).
+The infrastructure has been used extensively in GPU-backed research, including concurrent execution across multiple
+rented GPUs. See the [validation history](docs/STATUS.md) for tested capabilities and limitations.
 
 ### Scientific tooling (working, with narrower validation)
 
