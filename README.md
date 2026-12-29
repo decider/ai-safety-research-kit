@@ -1,31 +1,57 @@
-# InterpLab: Safety Research Kit
+# InterpLab: AI Safety Research Kit
 
-**Open-source research infrastructure for AI safety, model evaluation, and interpretability.** InterpLab started as a
-kit for mechanistic interpretability experiments and has grown into a broader research toolkit. It helps a researcher
-and their coding agent (Claude Code or Codex) plan, run, evaluate, and document studies on open-weight models:
+**Open-source infrastructure for running rigorous, budget-controlled AI research with coding agents.**
 
-- **Plans the study.** It writes the design down and locks it before any data exists, so the answer cannot be tuned
-  after the fact. It prices the worst case and waits for your yes before it spends anything.
-- **Picks the model on Hugging Face,** pinned to an exact version, so the run can be repeated.
-- **Rents the GPUs.** It watches the GPU provider for free machines (every 5 seconds), rents them the moment they show
-  up, and shuts them down when the work is done or the time or money runs out.
-- **Scales to as many GPUs as you allow.** Rented GPUs work as a pool: a study's work waits in a queue, and each free
-  GPU takes the next piece. You set the limit, up to 64. The same pool code has run one study on three rented GPUs at
-  once, and up to four GPUs on one account at once ([docs/STATUS.md](docs/STATUS.md)). Studies can line up too: `chain` runs them one after another, and with `--keep-warm` and one
-  GPU the next study reuses the machine that is already up.
-- **Writes up what it found,** null results included, and records what it cost.
+InterpLab began as a mechanistic interpretability toolkit and has grown into a framework for planning, running,
+evaluating, and documenting studies on open-weight models. The goal is to spend less time managing experiments,
+GPUs, and budgets, and more time answering research questions. It works with coding agents such as Claude Code
+and Codex.
 
-The aim is to reduce the engineering overhead of rigorous AI safety research. The same study infrastructure supports
-several complementary kinds of research:
+## What the kit provides
 
-- **Interpretability:** neuron-level analysis tools for Qwen3 models.
-- **Model evaluation and monitoring:** reusable evaluation and scoring infrastructure, with controls and held-out checks.
-- **Experimental training:** components for studying how training affects model behavior and monitor performance. This is early-stage tooling; see [docs/TRAINING.md](docs/TRAINING.md) for validation and limits.
-- **Research operations:** study planning, budget accounting, reproducible model selection, GPU provisioning, and result reporting.
+### Research infrastructure (most established)
 
-InterpLab is not a general-purpose interpretability library: [TransformerLens] and [nnsight] cover far more models and
-methods. It provides a shared study workflow around these research areas. The public kit contains reusable tooling, not
-all task environments or private experiment records. The Python package and repository remain `interplab`.
+- **GPU provisioning and orchestration.** Rent machines on Lambda Cloud when capacity becomes available, distribute
+  independent work across a queue of GPUs, reuse a warm machine across sequential studies, and track termination.
+  Set a concurrency limit from 1 to 64; each machine runs its own piece of work.
+- **Budget and cost management.** Estimate worst-case cost before launch, reserve funds against a shared budget ledger,
+  track GPU and API usage, and reconcile costs with receipts. Paid launches through the normal Lambda workflow require
+  a matching reservation. These controls are advisory, not provider-enforced spending limits.
+- **Study design and execution.** Define a research question, primary metric, pass criteria, experimental arms, and
+  stopping conditions. Validate the study, smoke-test the code on a tiny CPU model, and record a lock of key design
+  fields before collecting results.
+- **Reproducibility and reporting.** Pin model revisions, record seeds and code hashes, retain transcripts and scores,
+  collect raw results and optional checksum-verified storage, and generate reports that include null results and costs.
+
+The underlying infrastructure was used in roughly **85 logged GPU pool runs and 67 locked studies**, including
+one study distributed across three rented GPUs and up to four GPUs running concurrently on one account. These are
+records from the original research code, not independent benchmarks of the public release. The public kit itself
+has completed three small paid study runs. See [validation history](docs/STATUS.md).
+
+### Scientific tooling (working, with narrower validation)
+
+- **Model evaluation and monitoring.** Run benchmark-style studies, score outputs with deterministic rules, tests,
+  or LLM judges, and support controls and held-out evaluation.
+- **Interpretability.** Capture activations, trace the contribution of neurons, and support neuron-level experiments
+  on Qwen3-style models. Not all operations have been tested on rented GPUs.
+- **Extensible experiments.** Define custom study operations, graders, and task environments using the same
+  infrastructure rather than rebuilding the operational workflow for each project.
+
+### Experimental training (early stage)
+
+The kit also contains experimental post-training components for studying model behavior and monitor performance.
+The public training code has completed one short toy-task GPU trial; it is not a mature general-purpose RL framework
+or a complete implementation of the research experiments. See [training status and limits](docs/TRAINING.md).
+
+## Maturity and scope
+
+The research infrastructure is the most established part of the project. It is still research software, not a
+production service: Lambda Cloud is the only supported GPU provider, and some recovery and cancellation paths have
+been tested only on emulated hosts. The public release includes reusable components, not every task environment or
+private experiment record. See [STATUS.md](docs/STATUS.md) and [LIMITS.md](docs/LIMITS.md) for details.
+
+InterpLab is not a general-purpose interpretability library: [TransformerLens] and [nnsight] cover far more models
+and methods. Its focus is the shared research workflow. The Python package and repository remain `interplab`.
 
 [TransformerLens]: https://pypi.org/project/transformer-lens/
 [nnsight]: https://pypi.org/project/nnsight/
@@ -35,7 +61,7 @@ all task environments or private experiment records. The Python package and repo
 You need Python 3.12 and about 1 GB of disk. No account, no key and no GPU.
 
 ```
-git clone <this repository> interplab && cd interplab
+git clone https://github.com/decider/interplab.git && cd interplab
 uv venv --python 3.12 && . .venv/bin/activate
 uv pip install numpy==2.2.6
 uv pip install torch==2.8.0 transformers==5.22.1 accelerate==1.10.1 --torch-backend cpu
