@@ -1,8 +1,8 @@
-# InterpLab: AI Safety Research Kit
+# AI Safety Research Kit
 
 **Open-source infrastructure for running rigorous, budget-controlled AI research with coding agents.**
 
-InterpLab began as a mechanistic interpretability toolkit and has grown into a framework for planning, running,
+The kit began as a mechanistic interpretability toolkit and has grown into a framework for planning, running,
 evaluating, and documenting studies on open-weight models. The goal is to spend less time managing experiments,
 GPUs, and budgets, and more time answering research questions. It works with coding agents such as Claude Code
 and Codex.
@@ -48,8 +48,8 @@ production service: Lambda Cloud is the only supported GPU provider, and some re
 been tested only on emulated hosts. The public release includes reusable components, not every task environment or
 private experiment record. See [STATUS.md](docs/STATUS.md) and [LIMITS.md](docs/LIMITS.md) for details.
 
-InterpLab is not a general-purpose interpretability library: [TransformerLens] and [nnsight] cover far more models
-and methods. Its focus is the shared research workflow. The Python package and repository remain `interplab`.
+The kit is not a general-purpose interpretability library: [TransformerLens] and [nnsight] cover far more models
+and methods. Its focus is the shared research workflow. The existing Python import and GitHub repository name are `interplab`.
 
 [TransformerLens]: https://pypi.org/project/transformer-lens/
 [nnsight]: https://pypi.org/project/nnsight/
