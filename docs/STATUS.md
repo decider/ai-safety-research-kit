@@ -117,7 +117,7 @@ runs/               raw outputs (ignored by git)
 Docs:
 
 - [docs/QUICKSTART.md](QUICKSTART.md): the free demo, step by step.
-- [docs/STATUS.md](STATUS.md): this page, with the kit's own two paid tests.
+- [docs/STATUS.md](STATUS.md): this page, with three paid validation runs and a separate short training trial.
 - [docs/LIMITS.md](LIMITS.md): what the checks stop, and every way around them we know of.
 - [docs/FIRST_STUDY.md](FIRST_STUDY.md): make your own study from the demo.
 - [docs/ACCOUNTS.md](ACCOUNTS.md): create the accounts, with free checks.
@@ -144,13 +144,13 @@ Skills for the agent: [design-card](../skills/design-card/SKILL.md), [run-experi
   logged incidents, 12 of which became guards in code. The rules here come from those incidents. Several GPUs at once
   ran there too: one study split its work across three rented H100s in one queue, another across two, and up to four
   GPUs were live on the account at once for separate studies. The kit's pool is that same code, renamed. The kit itself, as cut,
-  has had the two paid tests above, plus the free tests on emulated hosts and the tiny model.
+  has had the three paid validation runs above, a separate short training trial, and free tests on emulated hosts and the tiny model.
 - **Only on emulated hosts so far:** a persistent-filesystem boot. Keep-warm works
   with one GPU only; the code refuses it for more.
 - **Emulation proves logic, not hardware.** The CPU tests cannot show that a real machine boots or that the network
   behaves. A real run can still fail for those reasons. In the code this kit was cut from, boots took about 8 to 9
   minutes at the median and 14 to 18 in about one boot in three; capacity waits ran from seconds to over 20 minutes.
-  The kit's own two runs saw boots of about 6.5 and 7 minutes and no capacity wait.
+  The kit's first two paid validation runs saw boots of about 6.5 and 7 minutes and no capacity wait.
 - **Python 3.12, Linux.** macOS is expected to work and was not tested. Windows is not supported.
 - **Not maintained as a product.** There is no support, no release schedule and no promise that a provider's API will
   not change under it. Expect to read the code.
