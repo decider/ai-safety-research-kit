@@ -49,7 +49,7 @@ been tested only on emulated hosts. The public release includes reusable compone
 private experiment record. See [STATUS.md](docs/STATUS.md) and [LIMITS.md](docs/LIMITS.md) for details.
 
 The kit is not a general-purpose interpretability library: [TransformerLens] and [nnsight] cover far more models
-and methods. Its focus is the shared research workflow. The existing Python import and GitHub repository name are `interplab`.
+and methods. Its focus is the shared research workflow. The Python import name remains `interplab`.
 
 [TransformerLens]: https://pypi.org/project/transformer-lens/
 [nnsight]: https://pypi.org/project/nnsight/
@@ -59,7 +59,7 @@ and methods. Its focus is the shared research workflow. The existing Python impo
 You need Python 3.12 and about 1 GB of disk. No account, no key and no GPU.
 
 ```
-git clone https://github.com/decider/interplab.git && cd interplab
+git clone https://github.com/decider/ai-safety-research-kit.git && cd ai-safety-research-kit
 uv venv --python 3.12 && . .venv/bin/activate
 uv pip install numpy==2.2.6
 uv pip install torch==2.8.0 transformers==5.22.1 accelerate==1.10.1 --torch-backend cpu
