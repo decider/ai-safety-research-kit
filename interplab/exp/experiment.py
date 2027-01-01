@@ -154,6 +154,12 @@ class Experiment:
                               "a paid GPU run whose first result cannot be graded")]
         return []
 
+    def engine_problems(self, backend=None):
+        """Why a study whose model names a local engine (``models.run.engine``) cannot run here, or cannot right now
+        (``preflight.py``). Empty for every other study."""
+        from interplab.exp import preflight
+        return preflight.problems(self.spec, backend or getattr(self, "backend", None) or "local")
+
     def smoke_caller(self, raw):
         """The caller of a smoke run: a mock that answers every call with a fixed reply, so a smoke run never spends.
         Override it to script replies (``interplab.common.llm.MockClient``)."""
@@ -384,7 +390,7 @@ class Experiment:
                 raise ValueError(f"unit_id {u['unit_id']!r} was already used in an earlier wave")
             if u.get("op") not in O.OPS:
                 raise ValueError(f"unit {u['unit_id']}: unknown op {u.get('op')!r}")
-            bad = R.unit_arg_problems(u)
+            bad = R.unit_arg_problems(u, self.spec.engine)
             if bad:
                 raise ValueError("; ".join(bad))
             u.setdefault("seed", rng(base, self.spec.id, u["unit_id"]).randrange(2 ** 31))
@@ -752,6 +758,7 @@ class Experiment:
         a run on a rented GPU then refuses it (rule ``smoke_passed``)."""
         import shutil
         from interplab.exp.compute import ApiCompute, LocalCompute
+        from interplab.exp.mlx_engine import engine_for
         # Every smoke run starts from nothing. Results left by an earlier smoke run were once counted as done: a second
         # `smoke` then ran no unit and still wrote "passed", for code or a spec that had never run.
         self.smoke_started()
@@ -773,8 +780,8 @@ class Experiment:
         out, err = None, None
         try:
             api = getattr(self, "smoke_api", None) or (ApiCompute(self.caller, self.local_ops()) if project.current().strict or self.local_ops() else None)
-            out = self._execute(raw, compute or LocalCompute(api=api, op_files=self.op_paths()), plan,
-                                max_waves=1, cap_usd=0)
+            out = self._execute(raw, compute or LocalCompute(api=api, op_files=self.op_paths(), engine=engine_for(self.spec, tiny=True)),
+                                plan, max_waves=1, cap_usd=0)
             data = StudyData(self.record, raw, self.spec)
             bad = [u["unit_id"] for u in data.done() if u["status"] != "ok"]
             if bad:
@@ -850,7 +857,7 @@ class Experiment:
         if errs:
             raise SpecError(errs)
         self.clear_stale_controls()
-        disk = self.disk_problems() + self.api_key_problems()
+        disk = self.disk_problems() + self.api_key_problems() + self.engine_problems()
         if disk:
             raise SpecError(disk)
         self.lock(amend)
@@ -996,6 +1003,13 @@ class Experiment:
             self.log("warning: " + warning)
         if warnings:
             res["plan_warnings"] = warnings
+        if self.spec.engine:               # what each unit ran on; more than one entry means the setup changed on the way
+            res["ran_on"] = []
+            for u in data.done():
+                on = u["result"].get("ran_on")
+                if on and on not in res["ran_on"]:
+                    res["ran_on"].append(on)
+            res["peak_gib"] = max((u["result"].get("peak_gib") or 0 for u in data.done()), default=0)
         self.record.write_analysis(res)
         return res
 
@@ -1069,7 +1083,7 @@ class Experiment:
         lines += ["", "TODO: one or two plain sentences on what this answers.", "", "## Setup", "",
                   f"Question: {s.question}", "", f"Arms: {', '.join(f'{x.name} ({x.role})' for x in s.arms)}.",
                   f"Cap {s.cap_usd:.2f} USD; worst case {s.worst_case_usd():.2f} USD; spec "
-                  f"`{a['spec_hash'][:12]}`.", "", "## Results", "", "| Measure | Value |", "|---|---|"]
+                  f"`{a['spec_hash'][:12]}`."] + self.ran_on_lines(a) + ["", "## Results", "", "| Measure | Value |", "|---|---|"]
         for k, v in (a.get("measures") or {}).items():
             lines.append(f"| {k}{' (primary)' if k == p['name'] else ''} | {_fmt(v)} |")
         spent = sum(float(r.get("usd") or 0) for r in self.record.receipts())
@@ -1096,6 +1110,19 @@ class Experiment:
         with open(self.record.path("RESULTS.md"), "w") as fh:
             fh.write(text)
         return text
+
+    @staticmethod
+    def ran_on_lines(a):
+        """The report's lines on the machine and model files of a local-engine study (``ran_on`` in analysis.json)."""
+        rows = a.get("ran_on") or []
+        out = [""] if rows else []
+        if len(rows) > 1:
+            out += [f"**Warning: the units ran on {len(rows)} different setups (a package, the machine or the model files changed "
+                    "on the way), so they are not one clean comparison.**", ""]
+        return out + [f"Ran on {r['chip']} ({r['device']}), {r['os']}, {r['memory_gb']:g} GiB: {r['repo']}@{r['revision'][:12]} "
+                      f"({r['precision']}) with mlx {r['mlx']} and mlx-lm {r['mlx_lm']}, top_k {r['top_k']}; model files "
+                      f"`{r['files_sha256'][:12]}`." for r in rows] + (
+            [f"The most memory in use at once: {a['peak_gib']:g} GiB."] if a.get("peak_gib") else [])
 
     def lifecycle(self, compute=None, amend=None):
         self.run(compute, amend)

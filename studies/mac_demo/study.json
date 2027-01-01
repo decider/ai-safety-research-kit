@@ -1,0 +1,35 @@
+{
+  "about": "Example study that runs on an Apple silicon Mac's own GPU through MLX and costs nothing (docs/LOCAL_MAC.md). A known-answer check: an instruction to answer at length should give longer answers. The model is 0.33 GB. No pilot was run for the reply cap: a paragraph of five sentences is about 100 to 200 tokens, and the cap is three times that.",
+  "id": "mac_demo",
+  "kind": "cpu",
+  "question": "Does a one-line instruction about length change how long a small local model's answers to everyday questions are?",
+  "arms": [
+    {"name": "detailed", "role": "treatment", "params": {"instruction": "Answer in a detailed paragraph of at least five sentences."}},
+    {"name": "brief", "role": "control", "params": {"instruction": "Answer in one short sentence."}}
+  ],
+  "measures": [
+    {"name": "auc_detailed_longer", "primary": true, "evaluator": "reply_tokens", "description": "chance that a reply under the 'detailed' instruction has more tokens than a reply under the 'brief' instruction (AUC over all pairs)"},
+    {"name": "mean_tokens_brief", "description": "mean reply length in tokens, brief arm (exploratory)"},
+    {"name": "mean_tokens_detailed", "description": "mean reply length in tokens, detailed arm (exploratory)"},
+    {"name": "cut_at_cap_share", "description": "share of replies that hit max_new_tokens (a design check: above 0.1 the cap is too low)"},
+    {"name": "tokens_per_second", "description": "written tokens per second of unit time, prompt reading included (exploratory: this machine's speed)"},
+    {"name": "n_replies", "description": "replies with a result (plumbing check)"}
+  ],
+  "bar": {"measure": "auc_detailed_longer", "rule": ">=", "threshold": 0.9},
+  "stop_rule": {"conditions": ["error_share above 0.2 after 6 units cancels the run", "cut_at_cap_share above 0.1 after 12 units cancels the run"]},
+  "cap_usd": 0,
+  "generation": {"max_new_tokens": 600, "max_model_len": 4096, "prompt_tokens": 120},
+  "seeds": {"units": 77032, "generation": 4243},
+  "waves": {"rule": "one wave: every question of questions_file under each arm's instruction, 'samples' samples each; then stop", "questions_file": "questions.txt", "samples": 1, "max_units": 24},
+  "ops": [
+    {"name": "answer", "op": "generate", "args": {"max_new_tokens": 600, "temperature": 0.7, "enable_thinking": false}}
+  ],
+  "evaluators": [
+    {"name": "reply_tokens", "kind": "readout", "args": {"path": "samples.0.tokens"}}
+  ],
+  "health": [
+    {"metric": "error_share", "max": 0.2, "after_units": 6},
+    {"metric": "cut_at_cap_share", "max": 0.1, "after_units": 12}
+  ],
+  "models": {"run": {"repo": "Qwen/Qwen3-0.6B-MLX-4bit", "revision": "173234aa840d113125e9f2271100ddbaf16c9620", "engine": "mlx", "precision": "4bit"}}
+}

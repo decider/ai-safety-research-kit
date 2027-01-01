@@ -200,12 +200,16 @@ A report of one of these as still open is a bug; see [SECURITY.md](../SECURITY.m
 
 32. **The kit trusts the Jupyter page of each rented machine.** It sends the job and reads results through it. If that page
     changes, is slow, or is not what it should be, the kit cannot tell.
-33. **The kit needs file locks and a Unix machine.** Linux is tested, macOS is not, and Windows is not supported.
+33. **The kit needs file locks and a Unix machine.** Linux is tested, on macOS only a study on the Mac's own GPU
+    ([LOCAL_MAC.md](LOCAL_MAC.md)), and Windows is not supported.
 34. **Not every saved record carries a version.** Only `lock.json`, the smoke receipt, `receipts/costs.jsonl` rows, ledger
     rows, `pool_receipt.json` and `shared_receipt.json` carry `format_version`. The session `receipt.json`,
     `results/analysis.json`, `hf_sync.json`, `WARM.json` and the chain record do not.
 35. **Anything the user account can do, the agent can do:** change the code, the tests, the hook, the settings, the ledger
     and these checks.
+36. **The memory check of a Mac study is an estimate.** It adds the weights, the longest context and 1.5 GiB to work in, and
+    reads the free memory once, before the run. Another app can still take that memory while the study runs, and
+    `--allow-low-memory` skips the free-memory part (`interplab/exp/preflight.py`).
 
 ## If you need a hard limit
 

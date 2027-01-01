@@ -122,6 +122,8 @@ setting, with its default, is in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
   ```
 
   If a run was going, give the same `run` command again: it re-attaches and finishes. See [docs/GPU.md](docs/GPU.md).
+- **A Mac can do part of it for free.** A study that only samples replies can run on an Apple silicon Mac's own GPU, with the
+  same commands. See [docs/LOCAL_MAC.md](docs/LOCAL_MAC.md) for what has been tested.
 - **Tested on** Python 3.12 on Linux. The interpretability workflow has had three small paid runs; the public training components have had one short toy-task GPU trial. Windows is not supported. See [docs/STATUS.md](docs/STATUS.md) and [docs/TRAINING.md](docs/TRAINING.md) for what has and has not been validated.
 
 ## More
@@ -131,6 +133,7 @@ setting, with its default, is in [docs/ACCOUNTS.md](docs/ACCOUNTS.md).
   refuse a prompt (section 14).
 - [docs/ACCOUNTS.md](docs/ACCOUNTS.md): set up the accounts, and every variable.
 - [docs/GPU.md](docs/GPU.md): the GPU pool, warm machines and rescuing a session.
+- [docs/LOCAL_MAC.md](docs/LOCAL_MAC.md): run a study on your Mac's own GPU, for free.
 - [docs/TRAINING.md](docs/TRAINING.md): train copies of a model on points that a check gives.
 - [docs/COSTS.md](docs/COSTS.md) and [docs/LEDGER.md](docs/LEDGER.md): what a run costs and how the budget is held.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the study framework, for adding a study or an operation.

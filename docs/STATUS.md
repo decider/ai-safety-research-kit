@@ -102,7 +102,7 @@ interplab/ledger/    the budget ledger as code
 interplab/config/    the default host config
 interplab/smoke/, interplab/fixtures/   emulated hosts and toy handlers for tests
 studies/<id>/       one folder per study: study.json (the spec) and study.py (the class); the record lands beside them
-                    (examples: exp_demo, answer_demo, length_demo, surprisal_demo, trace_demo)
+                    (examples: exp_demo, answer_demo, length_demo, surprisal_demo, trace_demo, mac_demo)
 skills/             step-by-step procedures for the agent
 hooks/              the optional launch gate
 docs/               architecture, GPU guide, accounts, comparison, first study, operating lessons, status
@@ -123,6 +123,7 @@ Docs:
 - [docs/ACCOUNTS.md](ACCOUNTS.md): create the accounts, with free checks.
 - [docs/ARCHITECTURE.md](ARCHITECTURE.md): the study framework.
 - [docs/GPU.md](GPU.md): the work pool and shared hosts.
+- [docs/LOCAL_MAC.md](LOCAL_MAC.md): run a study on your Mac's own GPU, for free.
 - [docs/COSTS.md](COSTS.md): what a paid run costs, and exactly what the code checks.
 - [docs/LEDGER.md](LEDGER.md): the budget ledger.
 - [docs/OPERATING_LESSONS.md](OPERATING_LESSONS.md): what went wrong before, and the rule each failure produced.
@@ -151,7 +152,9 @@ Skills for the agent: [design-card](../skills/design-card/SKILL.md), [run-experi
   behaves. A real run can still fail for those reasons. In the code this kit was cut from, boots took about 8 to 9
   minutes at the median and 14 to 18 in about one boot in three; capacity waits ran from seconds to over 20 minutes.
   The kit's first two paid validation runs saw boots of about 6.5 and 7 minutes and no capacity wait.
-- **Python 3.12, Linux.** macOS is expected to work and was not tested. Windows is not supported.
+- **Python 3.12, Linux.** On macOS only the Mac path below was tested; the rest is expected to work. Windows is not supported.
+- **A study on a Mac's own GPU** ([LOCAL_MAC.md](LOCAL_MAC.md)) has run on one Mac (M3 Pro, 36 GB) with one small model
+  (Qwen3-0.6B, 4-bit): the demo study, a stop and resume, and the tests. Larger models and long runs were not tried.
 - **Not maintained as a product.** There is no support, no release schedule and no promise that a provider's API will
   not change under it. Expect to read the code.
 - **Small audience.** This suits a few people who work this way. It is not a general tool, and nobody outside the

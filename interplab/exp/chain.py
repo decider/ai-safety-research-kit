@@ -52,6 +52,7 @@ def link_problems(spec_path, backend, *, first, no_ledger=False, real_model=Fals
             out += [f"inputs: {m}" for m in exp.check_inputs()]
         except Exception as e:   # noqa: BLE001  a hook that crashes is itself a problem
             out.append(f"inputs: check_inputs failed: {type(e).__name__}: {e}")
+    out += [str(p) for p in exp.engine_problems(backend)]
     for problem in (cli.ledger_problem(exp.spec, backend, skip=no_ledger),
                     cli.real_model_problem(exp.spec, backend, allow=real_model)):
         if problem:

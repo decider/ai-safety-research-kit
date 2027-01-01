@@ -2,7 +2,8 @@
 each result into the study's raw store as it lands; ``close()`` ends the backend and returns its summary.
 
 - ``LocalCompute``: this machine. GPU ops run through the host handler (``nm_exp_ops``) with a stand-in ``Ctx`` on the
-  config's model (the tiny model under ``INTERPLAB_TEST=1``); API ops run through ``ApiCompute``.
+  config's model (the tiny model under ``INTERPLAB_TEST=1``), or on a local engine when the study's model names one
+  (``mlx_engine.py``: a Mac's GPU); API ops run through ``ApiCompute``.
 - ``PoolCompute``: the GPU pool (``interplab/infra/gpu_pool.py``) in hold-open mode, so later waves reuse the GPUs
   already up. Its work folder is the raw store, so results land at ``results/<unit_id>/<part>.<ext>`` directly.
   ``max_gpus`` 1 is one GPU, as a single session was. Backends: ``lambda`` (paid; needs ``allow_launch``),
@@ -351,8 +352,8 @@ def host_roundtrip(res):
 class LocalCompute:
     name = "local"
 
-    def __init__(self, cfg=None, api=None, out_dir=None, model=None, tok=None, op_files=()):
-        self.cfg, self.api = cfg, api or ApiCompute()
+    def __init__(self, cfg=None, api=None, out_dir=None, model=None, tok=None, op_files=(), engine=None):
+        self.cfg, self.api, self.engine = cfg, api or ApiCompute(), engine
         self.out_dir, self.model, self.tok = out_dir, model, tok
         self.op_files = [os.path.abspath(p) for p in op_files or ()]
         self._ctx = None
@@ -376,7 +377,12 @@ class LocalCompute:
         for u in units:
             if should_stop and should_stop():
                 return dict(stopped=True)
-            res, arrays = (_host().run_unit(u, self.ctx(raw)) if _wanted(u) else self.api.run(u))
+            if not _wanted(u):
+                res, arrays = self.api.run(u)
+            elif self.engine is not None:
+                res, arrays = self.engine.run(u)
+            else:
+                res, arrays = _host().run_unit(u, self.ctx(raw))
             res = host_roundtrip(res)
             raw.write_result(u["unit_id"], res, arrays)
             self.n_done += 1
@@ -392,6 +398,8 @@ class LocalCompute:
         return self.api.cost_usd
 
     def close(self, keep_warm=0.0, end=None):
+        if self.engine is not None:
+            self.engine.close()
         return dict(backend="local", done=self.n_done, usd=self.spent_usd())
 
 
@@ -665,7 +673,8 @@ def make_compute(spec, backend, raw=None, *, cfg=None, caller=None, allow_launch
     if backend == "local" or spec.kind in ("api", "cpu"):
         if shared_host:
             raise SystemExit("--shared-host needs a pool backend (pool-local or lambda)")
-        return LocalCompute(cfg, api, op_files=op_files)
+        from interplab.exp.mlx_engine import engine_for
+        return LocalCompute(cfg, api, op_files=op_files, engine=engine_for(spec))
     over = dict(pool_over or {})
     if max_gpus is not None:
         over["max_gpus"] = int(max_gpus)
