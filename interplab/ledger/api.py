@@ -18,7 +18,7 @@ import secrets
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_CEILING
 from pathlib import Path
 
 try:  # fcntl exists on Linux and macOS only
@@ -121,9 +121,27 @@ def config(root=None) -> dict:
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
         cfg["ceiling_usd"] = fmt(dec(cfg["ceiling_usd"]))
+        thresholds(cfg)
+        if dec(cfg["ceiling_usd"]) <= 0:
+            raise LedgerError("ceiling must be positive")
     except (ValueError, KeyError, TypeError, LedgerError) as e:
         raise LedgerError(f"config.json is broken ({e})") from None
     return cfg
+
+
+def thresholds(cfg):
+    warn, stop = dec(cfg.get("warn_percent", "75")), dec(cfg.get("stop_percent", "90"))
+    if not Decimal(0) < warn < stop <= Decimal(100):
+        raise LedgerError("require 0 < warn_percent < stop_percent <= 100")
+    return warn, stop
+
+
+def worst_case_amount(value):
+    """Round a computed estimate UP to the ledger's four decimal places."""
+    d = Decimal(str(value))
+    if not d.is_finite() or d < 0 or d > MAX_USD:
+        raise LedgerError("invalid worst-case cost")
+    return d.quantize(CENT4, rounding=ROUND_CEILING)
 
 
 def ceiling(root=None) -> Decimal:
@@ -250,8 +268,35 @@ def totals(root=None) -> dict:
     return {"settled_usd": fmt(s), "in_flight_usd": fmt(f), "ceiling_usd": fmt(c), "headroom_usd": fmt(c - s - f)}
 
 
+def _status(cfg, rows):
+    cap, s, f = dec(cfg["ceiling_usd"]), _settled(rows), _in_flight(rows)
+    warn, stop = thresholds(cfg)
+    projected = s + f
+    percent = projected * 100 / cap
+    state = ("over_cap" if projected > cap else "paused" if percent >= stop else
+             "warning" if percent >= warn else "ok")
+    return dict(settled_usd=fmt(s), in_flight_usd=fmt(f), projected_usd=fmt(projected),
+                ceiling_usd=fmt(cap), headroom_usd=fmt(cap - projected),
+                projected_percent=round(float(percent), 2), warn_percent=float(warn),
+                stop_percent=float(stop), state=state)
+
+
+def status(root=None):
+    r = _root(root)
+    with _locked(r):
+        return _status(config(r), load_rows(r))
+
+
+def _threshold_config(cfg, warn_percent, stop_percent):
+    for key, value in (("warn_percent", warn_percent), ("stop_percent", stop_percent)):
+        if value is not None:
+            cfg[key] = fmt(dec(value))
+    thresholds(cfg)
+    return cfg
+
+
 # ---------------------------------------------------------------- writes
-def init(ceiling_usd=None, root=None, raise_to=None) -> dict:
+def init(ceiling_usd=None, root=None, raise_to=None, warn_percent=None, stop_percent=None) -> dict:
     r = _root(root)
     with _locked(r):
         path = r / "config.json"
@@ -259,12 +304,13 @@ def init(ceiling_usd=None, root=None, raise_to=None) -> dict:
             if raise_to is None:
                 raise LedgerError(f"{path} already exists; the ceiling is the hard stop. To raise it on purpose use "
                                   f"`init --raise-to USD`, which leaves a trace row")
-            old, new = ceiling(r), dec(raise_to)
+            old_cfg = config(r)
+            old, new = dec(old_cfg["ceiling_usd"]), dec(raise_to)
             if new <= old:
                 raise LedgerError(f"--raise-to {fmt(new)} must be above the current ceiling {fmt(old)}")
+            cfg = _threshold_config(dict(old_cfg, ceiling_usd=fmt(new)), warn_percent, stop_percent)
             _new_row(r, "ceiling", "ceiling", new, note=f"ceiling raised from {fmt(old)} to {fmt(new)}",
                      old_usd=fmt(old), new_usd=fmt(new))
-            cfg = {"ceiling_usd": fmt(new), "currency": "USD"}
             _atomic_write(path, json.dumps(cfg, indent=1) + "\n")
             return cfg
         if raise_to is not None:
@@ -274,17 +320,18 @@ def init(ceiling_usd=None, root=None, raise_to=None) -> dict:
         c = dec(ceiling_usd)
         if c <= 0:
             raise LedgerError("the ceiling must be above zero")
-        cfg = {"ceiling_usd": fmt(c), "currency": "USD"}
+        cfg = _threshold_config({"ceiling_usd": fmt(c), "currency": "USD"}, warn_percent, stop_percent)
         (r / "rows").mkdir(parents=True, exist_ok=True)
         _atomic_write(path, json.dumps(cfg, indent=1) + "\n")
         return cfg
 
 
-def reserve(step, usd, note="", add=False, root=None) -> dict:
+def reserve(step, usd, note="", add=False, root=None, auto=False) -> dict:
     """Reserve ``usd`` (the worst case) for ``step``. Refuses past the ceiling or a second open reservation.
 
     With ``add=True`` the amount is added to the step's open reservation: the old one is closed by a release row and
-    a new one for the sum is written, so a step still has one open reservation. The ceiling is checked either way."""
+    a new one for the sum is written, so a step still has one open reservation. The ceiling is checked either way.
+    Automatic admission also respects the configurable high-water threshold, without affecting existing work."""
     r = _root(root)
     step = _step(step)
     amount = dec(usd)
@@ -292,7 +339,8 @@ def reserve(step, usd, note="", add=False, root=None) -> dict:
         raise LedgerError("a reservation must be above zero")
     with _locked(r):
         rows = load_rows(r)
-        cap = ceiling(r)
+        cfg = config(r)
+        cap = dec(cfg["ceiling_usd"])
         s, f = _settled(rows), _in_flight(rows)
         open_ = _open_for(rows, step)
         if len(open_) > 1:
@@ -306,6 +354,16 @@ def reserve(step, usd, note="", add=False, root=None) -> dict:
         if s + f + extra > cap:
             raise LedgerError(f"refused: settled {fmt(s)} + in flight {fmt(f)} + new {fmt(extra)} = {fmt(s + f + extra)} "
                               f"is above the ceiling {fmt(cap)} (headroom {fmt(cap - s - f)})")
+        if auto:
+            if add:
+                raise LedgerError("automatic admission does not add to existing reservations")
+            if check(r):
+                raise LedgerError("ledger check failed; run `python -m interplab.ledger check`")
+            _, stop = thresholds(cfg)
+            if s + f >= cap * stop / 100 or s + f + extra > cap * stop / 100:
+                raise LedgerError(f"automatic launch paused at {stop:g}% projected committed budget; "
+                                  f"settled {fmt(s)}, in flight {fmt(f)}, next {fmt(extra)}, ceiling {fmt(cap)}. "
+                                  "Wait for settlement or request an approved budget increase.")
         if open_:
             old = open_[0]
             total = dec(old["usd"]) + amount

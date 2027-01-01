@@ -18,8 +18,13 @@ def reservation_problem(step, need_usd):
         return (f"this run's worst case is {need_usd!r} USD, which is not an amount, so the budget ledger cannot "
                 "cover it. Fix the study's numbers (for interactive: --max-usd)")
     try:
-        have = float(L.reserved_usd(step))
-        L.totals()                       # raises when the ledger has no ceiling yet
+        root = L.default_root()
+        with L._locked(root):
+            have = float(L.reserved_usd(step))
+            L.totals()                    # raises when the ledger has no ceiling yet
+            problems = L.check(root)
+            if problems:
+                return "budget ledger refuses new paid work: " + "; ".join(problems)
     except L.LedgerError as e:
         return (f"the budget ledger is not ready ({e}). Set the ceiling once: python -m interplab.ledger init --ceiling "
                 f"<USD>, then reserve this run: python -m interplab.ledger reserve --step {step} --usd {need:.2f}")

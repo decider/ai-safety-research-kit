@@ -15,11 +15,16 @@ def _parser():
     a = sub.add_parser("init", help="write config.json with the hard ceiling")
     a.add_argument("--ceiling", help="the ceiling in USD (first time)")
     a.add_argument("--raise-to", help="raise an existing ceiling to this amount; leaves a trace row")
+    a.add_argument("--warn-percent", help="projected-cost warning (default 75)")
+    a.add_argument("--stop-percent", help="pause new automatic reservations (default 90)")
     a = sub.add_parser("reserve", help="reserve a step's worst case before a paid run")
     a.add_argument("--step", required=True)
     a.add_argument("--usd", required=True)
     a.add_argument("--note", default="")
     a.add_argument("--add", action="store_true", help="raise the step's open reservation by --usd")
+    a.add_argument("--auto", action="store_true", help="atomic automatic admission under the high-water threshold")
+    a = sub.add_parser("reserve-study", help="automatically reserve a study's worst case from the shared ceiling")
+    a.add_argument("spec")
     a = sub.add_parser("settle", help="close a step's reservation with the real cost")
     a.add_argument("--step", required=True)
     a.add_argument("--usd", required=True)
@@ -29,6 +34,8 @@ def _parser():
     a.add_argument("--step", required=True)
     a.add_argument("--note", default="")
     a = sub.add_parser("total", help="settled, in flight, ceiling and headroom")
+    a.add_argument("--json", action="store_true")
+    a = sub.add_parser("status", help="shared budget, projected commitment and warning state")
     a.add_argument("--json", action="store_true")
     sub.add_parser("render", help="write LEDGER.md")
     sub.add_parser("check", help="exit non-zero on a broken row, a double close or a total over the ceiling")
@@ -40,11 +47,29 @@ def main(argv=None) -> int:
     root = a.root
     try:
         if a.cmd == "init":
-            cfg = api.init(a.ceiling, root=root, raise_to=a.raise_to)
+            cfg = api.init(a.ceiling, root=root, raise_to=a.raise_to, warn_percent=a.warn_percent, stop_percent=a.stop_percent)
             print(f"ceiling is now {cfg['ceiling_usd']} USD")
-        elif a.cmd == "reserve":
-            row = api.reserve(a.step, a.usd, note=a.note, add=a.add, root=root)
-            print(f"reserved {row['usd']} USD for {a.step}; headroom {api.totals(root)['headroom_usd']} USD")
+        elif a.cmd in ("reserve", "reserve-study"):
+            if a.cmd == "reserve-study":
+                from interplab.exp.spec import load_spec, SpecError
+                try:
+                    spec = load_spec(a.spec)
+                except (OSError, SpecError, ValueError) as e:
+                    raise api.LedgerError(f"cannot reserve study: {e}") from None
+                step = spec.id
+                # The normal run gate also checks the study's locked design and cost caps.
+                amount = api.worst_case_amount(spec.hardware.worst_gpu_usd() + spec.api_caps_usd())
+                if amount > api.worst_case_amount(spec.cap_usd):
+                    raise api.LedgerError("study worst-case cost exceeds its cap")
+                row = api.reserve(step, amount, note="automatic study admission", root=root, auto=True)
+            else:
+                step = a.step
+                row = api.reserve(step, a.usd, note=a.note, add=a.add, root=root, auto=a.auto)
+            print(f"reserved {row['usd']} USD for {step}; headroom {api.totals(root)['headroom_usd']} USD")
+            budget = api.status(root)
+            if budget["state"] != "ok":
+                print(f"budget {budget['state']}: {budget['projected_percent']:g}% projected "
+                      f"(settled {budget['settled_usd']}, in flight {budget['in_flight_usd']})", file=sys.stderr)
         elif a.cmd == "settle":
             row = api.settle(a.step, a.usd, receipts=a.receipt, note=a.note, root=root)
             if not row["had_reservation"]:
@@ -66,6 +91,15 @@ def main(argv=None) -> int:
             else:
                 print(f"settled   {t['settled_usd']} USD\nin flight {t['in_flight_usd']} USD\n"
                       f"ceiling   {t['ceiling_usd']} USD\nheadroom  {t['headroom_usd']} USD")
+        elif a.cmd == "status":
+            t = api.status(root)
+            if a.json:
+                print(json.dumps(t, indent=1))
+            else:
+                print(f"settled {t['settled_usd']} USD; reserved {t['in_flight_usd']} USD; "
+                      f"projected {t['projected_usd']} / {t['ceiling_usd']} USD "
+                      f"({t['projected_percent']:g}%, {t['state']})")
+            return 1 if t["state"] == "over_cap" else 0
         elif a.cmd == "render":
             api.render(root)
             print(f"wrote {(api._root(root) / 'LEDGER.md')}")
