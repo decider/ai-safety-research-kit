@@ -1,6 +1,7 @@
 """One CLI for every study.
 
     python -m interplab.exp validate    <study.json>                 every problem at once; exit 1 on an error
+                                        [--backend B]                also: can B ever run it, and is it ready right now?
     python -m interplab.exp smoke       <study.json> [--no-pool-local]  CPU run of the first units, then one unit of each
                                                                     GPU op on pool-local hosts; writes the receipt
     python -m interplab.exp cost        <study.json>                 worst case per part, against the cap
@@ -23,7 +24,8 @@
 
 ``run`` refuses when validation finds an error, when no passing smoke receipt matches the spec hash, or when a locked
 field changed after data exists (except one deadline extension of up to 25% of max_minutes). Backends: ``local``
-(this machine, the tiny model under INTERPLAB_TEST=1), ``pool-local`` (the pool over local ``nm_job.py`` hosts) and
+(this machine, the tiny model under INTERPLAB_TEST=1; a Mac's own GPU when the study's model names engine "mlx"),
+``pool-local`` (the pool over local ``nm_job.py`` hosts) and
 ``lambda`` (paid: only the session holding the user's approval and the ledger reservation passes --allow-launch; a strict project also asks for
 --experimental and a reservation in its ledger).
 """
@@ -67,7 +69,15 @@ def cmd_validate(a):
     errs = R.errors(ps)
     print(f"{a.spec}: {len(errs)} error(s), {len(ps) - len(errs)} warning(s)")
     _print_problems(ps)
-    return 1 if errs else 0
+    if errs or not a.backend:
+        return 1 if errs else 0
+    from interplab.exp import preflight
+    c = preflight.check(exp.spec, a.backend)
+    keys = [p.message for p in exp.api_key_problems()]
+    if keys:
+        c["right_now"] = (c["right_now"] or []) + keys
+    print(preflight.render(c, a.backend))
+    return 1 if c["can_ever"] or c["right_now"] else 0
 
 
 def cmd_smoke(a):
@@ -331,10 +341,13 @@ def real_model_problem(spec, backend, allow=False, env=None):
     to this machine and run it on its CPU, which is rarely what anyone wants (it once filled a disk), so it needs
     ``--real-model``."""
     from interplab.common.design import is_test
-    if backend not in ("local", "pool-local") or spec.kind != "gpu" or allow or is_test():
+    if backend not in ("local", "pool-local") or not (spec.kind == "gpu" or spec.engine) or allow or is_test():
         return None
     run = spec.models.get("run")
     name = f"{run.repo} " if run is not None else ""
+    if spec.engine:
+        return (f"this study runs {name}on this Mac. Pass --real-model to do that (it downloads the model if it is not in the "
+                "local cache), or set INTERPLAB_TEST=1 to rehearse with the tiny test model.")
     return (f"--backend {backend} runs on this machine. Set INTERPLAB_TEST=1 to use the tiny test model (what the "
             f"quickstart does), or pass --real-model to download the study's model {name}here and run it on this "
             "machine. A paid GPU run is --backend lambda.")
@@ -348,6 +361,8 @@ def _strict_problems(exp, a, paid_host):
         return "the study cannot run yet"
     problem = ledger_problem(exp.spec, "lambda" if paid_host else a.backend, skip=getattr(a, "no_ledger", False)) or \
         real_model_problem(exp.spec, a.backend, allow=getattr(a, "real_model", False))
+    if exp.spec.kind != "gpu" and exp.spec.engine and a.backend != "local":     # before the ledger's answer or a missing key
+        problem = exp.engine_problems(a.backend)[0].message
     if not problem and a.backend == "lambda" and not os.environ.get("LAMBDA_CLOUD_API"):   # before the pool, which would retry forever
         problem = ("LAMBDA_CLOUD_API is not set: renting a GPU needs the provider's API key "
                    "(python -m interplab.doctor shows what is set up)")
@@ -400,8 +415,11 @@ def cmd_run(a):
         print("refused: the study cannot run yet")
         _print_problems(e.problems)
         return 1
-    except BaseException:
+    except BaseException as e:
         _print_warm_line(exp, None)       # a crash or Ctrl-C: say whether the host was kept
+        if isinstance(e, KeyboardInterrupt) and exp.spec.engine:      # a Mac study: nothing is rented, so nothing to look after
+            print("stopped. Give the same command again to go on with the units that have no result yet.")
+            return 130
         raise
     print(json.dumps(out, indent=1, default=str))
     _print_warm_line(exp, (out.get("summary") or {}).get("warm"))
@@ -547,6 +565,7 @@ def cmd_interactive(a):
         print("refused: --max-usd and --max-minutes must be numbers above 0 (they are the session's own caps)")
         return 1
     problem = real_model_problem(exp.spec, a.backend, allow=getattr(a, "real_model", False)) if strict else None
+    problem = problem or next((p.message for p in exp.engine_problems(a.backend)), None)
     if problem:
         print("refused: " + problem)
         return 1
@@ -575,6 +594,7 @@ def _chain_parser(sub, whole):
     ch.add_argument("--wait-capacity", type=amount, default=0.0)
     ch.add_argument("--max-gpus", type=int, default=None, help="as for `run`")
     ch.add_argument("--real-model", action="store_true", help="as for `run`")
+    ch.add_argument("--allow-low-memory", action="store_true", help="as for `run`")
     ch.add_argument("--no-ledger", action="store_true", help="as for `run`")
     ch.add_argument("--no-hf-sync", action="store_true", help="as for `run`")
     ch.add_argument("--keep-local", action="store_true", help="as for `run`")
@@ -596,6 +616,9 @@ def main(argv=None):
                  "interactive", "resume", "release", "hf-sync", "reopen", "clear-test"):
         p = sub.add_parser(name, **whole)
         p.add_argument("spec")
+        if name == "validate":
+            p.add_argument("--backend", choices=["local", "pool-local", "lambda"], default=None,
+                           help="also check this backend: can it ever run the study, and is it ready right now? Starts nothing")
         if name in ("run", "interactive"):
             p.add_argument("--backend", choices=["local", "pool-local", "lambda"], default="local")
             p.add_argument("--allow-launch", action="store_true")
@@ -606,6 +629,8 @@ def main(argv=None):
                     paid.add_flag(p)
                 p.add_argument("--real-model", action="store_true",
                                help="for --backend local or pool-local without INTERPLAB_TEST=1: download the study's real model to this machine and run it here")
+                p.add_argument("--allow-low-memory", action="store_true",
+                               help="a study on this Mac's GPU: start although less memory is free than the model is estimated to need")
                 p.add_argument("--no-ledger", action="store_true", help="skip the ledger check of a paid run (only when the user keeps the budget elsewhere)")
         if name == "reopen":
             p.add_argument("--wave", type=int, default=None, metavar="K", help="only wave K (0-based); default every wave")
@@ -687,4 +712,6 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if getattr(a, "capture_mb", None) is not None:
         os.environ[project.current().env("EXP_CAPTURE_MB")] = str(a.capture_mb)
+    if getattr(a, "allow_low_memory", False):
+        os.environ[project.current().env("ALLOW_LOW_MEMORY")] = "1"        # read by preflight.py, for every link of a chain too
     return globals()[f"cmd_{a.cmd.replace('-', '_')}"](a)

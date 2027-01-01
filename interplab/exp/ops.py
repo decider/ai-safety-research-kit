@@ -107,6 +107,12 @@ for _name, _acc in dict(
         trace=("prompts", "targets", "foils", "layers", "rule=gxa|relp", "top_k", "save_full", "enable_thinking")).items():
     OPS[_name] = replace(OPS[_name], accepts=_acc)
 
+# The GPU ops a local engine runs (``models.run.engine``) and the args each reads there. An arg that only the GPU host
+# reads is refused on the engine, never dropped. No ``code_sandbox``: its jail needs Linux (``interplab/host/nm_jail.py``).
+ENGINE_OPS = dict(mlx=dict(
+    generate=("prompts", "max_new_tokens", "temperature", "n", "return_ids", "enable_thinking"),
+    agent_episode=("env=file_workspace", "task", "limits", "temperature", "enable_thinking")))
+
 # The args each built-in op cannot run without: a unit that lacks one fails when its wave is built, not on the host.
 for _name, _req in dict(
         generate=("prompts|prompt_ids", "max_new_tokens"),

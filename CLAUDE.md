@@ -171,5 +171,7 @@ Each comes from a real failure; the longer list is in [docs/OPERATING_LESSONS.md
   them. If your tool does not list a skill, read its file directly. [skills/README.md](skills/README.md) says how to add one.
 - Keys come from the environment (`.env.example` names them). The judge reads `INTERPLAB_ANTHROPIC_KEY`, never
   `ANTHROPIC_API_KEY`. Write amounts as "10.12 USD": some agents rewrite a dollar sign before a digit.
+- **A free run on the user's own Mac** (Apple silicon): give `models.run` an `engine` `"mlx"` and a `precision`, kind `cpu` or
+  `api`. Sampling and file-workspace episodes only, one run at a time ([docs/LOCAL_MAC.md](docs/LOCAL_MAC.md)).
 - Without a scheduler that survives restarts, write live sessions, deadlines and restart commands into
   `plans/PROJECT_SETTINGS.md`.

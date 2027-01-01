@@ -155,7 +155,7 @@ def _recovery(s, ctx):
 def _kind(s, ctx):
     gpu_ops = [o.name for o in s.ops if o.op in O.OPS and O.OPS[o.op].gpu]
     if s.kind in ("api", "cpu"):
-        if gpu_ops:
+        if gpu_ops and not s.engine:
             yield f"a {s.kind} study cannot run GPU ops {gpu_ops}"
         if s.hardware.max_gpus or s.hardware.gpu_types:
             yield f"a {s.kind} study rents no GPU: drop hardware.gpu_types and max_gpus"
@@ -166,6 +166,33 @@ def _kind(s, ctx):
             yield "a gpu study needs hardware.max_minutes"
         if not gpu_ops:
             yield _p("kind_fits_hardware", "", "a gpu study with no GPU op: should it be kind api or cpu?", "warning")
+
+
+MLX_QUANTIZED = re.compile(r"mlx.*\d\s*-?bit", re.I)       # Qwen/Qwen3-32B-MLX-4bit, mlx-community/...-4bit
+
+
+@rule("local_engine", "a study on a local engine (models.run.engine) is kind cpu or api, uses only the ops that engine "
+      "has and states its context length; a torch study names no MLX-quantized files",
+      "a local study that could rent a GPU, or a job its backend can never run")
+def _engine(s, ctx):
+    for k, m in s.models.items():
+        if m.engine and k != "run":
+            yield f"models.{k} names an engine: only models.run does"
+        elif k == "run" and not m.engine and MLX_QUANTIZED.search(m.repo):
+            yield (f"models.{k} is {m.repo!r}: transformers and vLLM cannot load MLX's quantized files. For this Mac give "
+                   "the pin an engine and a precision (docs/LOCAL_MAC.md); for a cloud GPU name the original repo")
+    if not s.engine:
+        return
+    if s.kind == "gpu":
+        yield (f"engine {s.engine!r} runs on this Mac and rents nothing: set kind to cpu (or to api, when the study also "
+               "pays for API calls) and drop the hardware block")
+    bad = [o.name for o in s.ops if o.op in O.OPS and O.OPS[o.op].gpu and o.op not in O.ENGINE_OPS[s.engine]]
+    if bad:
+        yield (f"ops {bad} need a cloud GPU (torch hooks or vLLM): engine {s.engine!r} runs "
+               f"{sorted(O.ENGINE_OPS[s.engine])} only")
+    g = s.generation
+    if not (g and g.max_model_len and g.prompt_tokens):
+        yield "set generation.max_model_len and prompt_tokens: they bound the model's memory on this Mac"
 
 
 @rule("max_gpus_limit", "1 <= max_gpus <= the user's instance limit", "more GPU instances at once than the user allows")
@@ -304,7 +331,7 @@ def _window(s, ctx):
 @rule("health_checks", "at least one health check; a generating op needs cut_at_cap_share <= 0.10",
       "broken runs were noticed only at the end")
 def _health(s, ctx):
-    if s.kind == "cpu":
+    if s.kind == "cpu" and not s.engine:
         return
     if not s.health:
         yield "no early-cancel health check: add the few metrics that would show a bad design (cut at cap, empty " \
@@ -341,9 +368,12 @@ MODE_ARGS = ("edit", "edits", "steer", "ablate", "neurons", "poles", "adapter", 
 SPEC_ARGS = ("api_cap_usd",)   # read by the cost rules, not by the op
 
 
-def accepted_args(op_name):
-    """{arg: allowed values or None} the op declares, ``{"*": None}`` for any, or None when it declares nothing."""
+def accepted_args(op_name, engine=None):
+    """{arg: allowed values or None} the op declares, ``{"*": None}`` for any, or None when it declares nothing. With
+    ``engine``: what the op reads there (``ops.ENGINE_OPS``), for an op that runs on the engine."""
     acc = getattr(O.OPS.get(op_name), "accepts", None)
+    if engine and O.OPS[op_name].gpu:
+        acc = O.ENGINE_OPS[engine].get(op_name, ())
     if acc is None:
         return None
     out = {}
@@ -353,22 +383,28 @@ def accepted_args(op_name):
     return out
 
 
-def arg_problems(op_name, args, where, strict=True):
+def arg_problems(op_name, args, where, strict=True, engine=None):
     """Problems with ``args`` for ``op_name``: an arg the op does not declare (every one when ``strict``, else only
-    ``MODE_ARGS``) or a value outside its declared list. An undeclared op gives none here (the rule warns)."""
-    acc = accepted_args(op_name)
+    ``MODE_ARGS`` and, on an ``engine``, what the op reads on a GPU host) or a value outside its declared list. An
+    undeclared op gives none here (the rule warns)."""
+    acc = accepted_args(op_name, engine)
     if acc is None or "*" in acc:
         return []
     out = []
+    on_host = (accepted_args(op_name) or {}) if engine else {}
     for k, v in sorted((args or {}).items()):
         if k in SPEC_ARGS:
             continue
         if k not in acc:
-            if strict or k in MODE_ARGS:
+            if k in on_host:
+                out.append(f"{where}: op {op_name!r} does not support arg {k!r} on engine {engine!r} (it reads "
+                           f"{sorted(acc)} there): leave it out, or run the study on a cloud GPU")
+            elif strict or k in MODE_ARGS:
                 out.append(f"{where}: op {op_name!r} does not support arg {k!r} (it reads {sorted(acc)}); build it "
                            "into the op and its OpSpec.accepts before a design is costed on it")
         elif acc[k] is not None and str(v) not in acc[k]:
-            out.append(f"{where}: op {op_name!r} supports {k}={'|'.join(acc[k])}, not {v!r}")
+            out.append(f"{where}: op {op_name!r} supports {k}={'|'.join(acc[k])}, not {v!r}"
+                       + (f" (engine {engine!r})" if engine else ""))
     return out
 
 
@@ -380,12 +416,14 @@ def missing_args(op_name, args, where):
             for r in getattr(spec, "requires", ()) if not have & set(r.split("|"))]
 
 
-def unit_arg_problems(unit):
+def unit_arg_problems(unit, engine=None):
     """For a unit about to be sent (wave building, so smoke too): required args, mode args and declared values are
-    checked; other undeclared args pass, since units may carry labels in args."""
+    checked; other undeclared args pass, since units may carry labels in args. ``engine``: the study's, if it names one."""
     where = f"unit {unit.get('unit_id', '?')}"
     op, args = unit.get("op"), unit.get("args") or {}
-    return missing_args(op, args, where) + arg_problems(op, args, where, strict=False)
+    if engine and O.OPS[op].gpu and op not in O.ENGINE_OPS[engine]:
+        return [f"{where}: op {op!r} does not run on engine {engine!r}"]
+    return missing_args(op, args, where) + arg_problems(op, args, where, strict=False, engine=engine)
 
 
 def _wave_entries(x, path="waves"):
@@ -416,7 +454,9 @@ def _op_args(s, ctx):
                 yield _p("ops_support_args", "", f"op {op!r} declares no accepted args (OpSpec.accepts), so its "
                                                  "args are not checked", "warning")
             continue
-        yield from arg_problems(op, args, where)
+        if s.engine and O.OPS[op].gpu and op not in O.ENGINE_OPS[s.engine]:
+            continue                        # local_engine reports it
+        yield from arg_problems(op, args, where, engine=s.engine)
 
 
 @rule("evaluators_registered", "every measure's evaluator is declared and of a known kind",
@@ -554,8 +594,9 @@ def _locked(s, ctx):
     if lock and lock.get("locked_hash") != locked_hash(s) and not ctx.get("amend"):
         if deadline_extension(lock, s) is not None:
             return
-        yield ("a locked field (question, primary measure, bar, stop rule, caps, arms, seeds, generation caps) changed "
-               "after data exists; this needs the user's amendment (run --amend \"<the user's words>\")")
+        yield ("a locked field (question, primary measure, bar, stop rule, caps, arms, seeds, generation caps"
+               f"{', model' if s.engine else ''}) changed after data exists; this needs the user's amendment (run --amend "
+               "\"<the user's words>\")")
 
 
 @rule("parent_exists", "a follow-up names a finished parent and adds at least one op",

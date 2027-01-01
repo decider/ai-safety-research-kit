@@ -6,14 +6,14 @@ Everything here is in `interplab/exp/` unless a path says otherwise.
 ## The idea
 
 A study is a question, a design and a bar, written down as data **before** any money is spent. The framework checks
-the design against 28 rules (2 more in an optional pack), proves the code runs on your CPU, locks the pass bar, sends the work to a GPU in
+the design against 31 rules (2 more in an optional pack), proves the code runs on your CPU, locks the pass bar, sends the work to a GPU in
 numbered waves, keeps every result on disk, scores results as they land, cancels early when the run looks wrong, and
 writes a results skeleton. You write two files per study; the framework does the rest. Studies can run alone, or
 as a pipeline that stops at the first one that did not pass (see "Test runs and real runs" and "Pipelines" below).
 
 ```
 study.json --load_spec--> rules (validate) --> smoke (CPU, then pool-local) --> smoke_receipt.json
-   run: run-mode check -> real-model guard (local) / ledger gate (paid) -> disk check -> lock.json
+   run: run-mode check -> real-model guard (local) / ledger gate (paid) -> disk check (a Mac study: preflight) -> lock.json
         -> next_units -> wave_NNN.jsonl (hashed, written first)
         -> compute.submit -> results/<unit>/<part>.json|.npz -> scores/<grader>.jsonl
         -> health checks + spend cap (cancel early) -> hf-sync -> close or keep the GPU warm
@@ -43,7 +43,7 @@ without a message, so check the spelling there. These fields exist:
 | `seeds` | `{name: integer}` | `generation` seeds sampling; `units` seeds unit order and draws. |
 | `ops` | list of `{name, op, args, reads, reward, penalty}` | `op` is a registered op. `reads` names earlier ops. `reward` names graders a training op of your own optimizes (the kit has none built in); `penalty` names monitors that take points away from caught samples. |
 | `evaluators`, `health` | `{name, kind, cap_usd, monitor, model, args}`; `{metric, max, min, after_units}` | Graders (see "Graders"); early-cancel checks (`after_units` defaults to 1). |
-| `models` | `{key: {repo, revision}}` | `models.run` is the model the GPU host loads. `revision` must be a 40-hex commit. A `gpu` spec with no `models.run` is not refused: the host loads its config's default model, and `validate` warns and names it. Always name the model. |
+| `models` | `{key: {repo, revision, engine, precision}}` | `models.run` is the model the GPU host loads. With `engine` `"mlx"` and a `precision` it runs on this Mac's own GPU instead ([LOCAL_MAC.md](LOCAL_MAC.md)). `revision` must be a 40-hex commit. A `gpu` spec with no `models.run` is not refused: the host loads its config's default model, and `validate` warns and names it. Always name the model. |
 | `controls`, `claims`, `rule_packs`, `parent` | `{identical_text, held_out_monitor}`; strings; strings; string | Controls and claims are read only by the optional `detection` rule pack. `rule_packs` turns optional rule packs on (default none, e.g. `["detection"]`). `parent` makes a follow-up. |
 | `exploratory_note`, `waves` | text; free JSON | `waves` is the locked wave rule your `next_units` must follow. An integer `max_units`, `n_units` or `units` in it is read as the expected unit count. |
 
@@ -84,10 +84,10 @@ In the raw store, **not** in git (`runs/exp/<id>/`, or `$INTERPLAB_EXP_RAW/<id>`
 ## The design rules
 
 `validate` runs every rule and prints all problems at once. An **error** blocks `run`; a **warning** only prints.
-`rules.RULES` holds the same table. `RULES` has 28 rules and always runs. `PACKS` holds the optional `detection` pack (2 more rules,
+`rules.RULES` holds the same table. `RULES` has 31 rules and always runs. `PACKS` holds the optional `detection` pack (2 more rules,
 `rule_pack_detection.py`), which runs only when a study lists it in `rule_packs`. Rules marked (run) are checked by `run` only.
 
-**Apply to any study (18)**
+**Apply to any study (19)**
 
 | Rule | Checks | Prevents |
 |---|---|---|
@@ -102,6 +102,7 @@ In the raw store, **not** in git (`runs/exp/<id>/`, or `$INTERPLAB_EXP_RAW/<id>`
 | `ops_registered` | every op is registered; op names are unique | a unit the host cannot run |
 | `ops_support_args` (warning if an op declares nothing) | op args are ones the op declares | costing a design on a mode that does not exist |
 | `evaluators_registered` | known grader kind; a judge has a model and a cap; each measure's grader exists | a measure no grader computes |
+| `no_batches` | no grader asks for the Batches API | a batch that takes hours to come back |
 | `stage_reads` | an op reads only earlier ops | a grader that ran on partial outputs |
 | `seeds_present` (warning without `seeds.units`) | sampling ops have `seeds.generation` | draws that cannot be repeated |
 | `pinned_models` | every `models` revision is a 40-hex commit | a model that changed under you |
@@ -110,13 +111,15 @@ In the raw store, **not** in git (`runs/exp/<id>/`, or `$INTERPLAB_EXP_RAW/<id>`
 | `smoke_passed` (run) | a passing smoke receipt for this exact spec hash and code hash | paid runs of code that never ran |
 | `locked_unchanged` (run) | locked fields match `lock.json`, unless amended | moving the bar after seeing data |
 
-**Apply to a model on a GPU, or to ops that write text (10)**
+**Apply to a model on a GPU, or to ops that write text (12)**
 
 | Rule | Checks | Prevents |
 |---|---|---|
 | `kind_fits_hardware` (warning if no GPU op) | `api` and `cpu` have no GPU op or price; `gpu` has types, prices and `max_minutes` | an API study billed for a GPU |
+| `local_engine` | a model pin with an `engine` (a Mac study) is kind `cpu` or `api`, uses only ops and args that engine has, and states its context length; a torch study names no MLX-quantized files | a local study that could rent a GPU, or a job its backend can never run |
 | `max_gpus_limit` | `max_gpus` is 1 up to `max_gpu_instances` in `settings.json` | more GPUs than the user allows |
 | `time_limit_generous` | `max_minutes` is at least `boot_minutes` + 2 x `work_minutes_estimate` | a slow boot that skips the work (a 19-minute boot once cost a whole run) |
+| `runtime_envelope` (warning without `hardware.envelope`) | `max_minutes` also covers the extension and the pool's deadline margin, and that worst case fits `cap_usd` | a limit that stops a study before it has all its answers |
 | `gen_caps_present` | an op that writes text needs `generation.max_new_tokens` | runs with no cap or a library default |
 | `gen_cap_vs_pilot` (warning if no pilot) | `max_new_tokens` is at least 2 x the pilot's longest message | most runs cut at a 2,048-token cap |
 | `kv_budget` | for `agent_episode`: `max_model_len` is at least `prompt_tokens` + `max_turns` x `max_new_tokens` | episodes ending as too long |
@@ -135,7 +138,7 @@ in `study.json`. The rules mean nothing for other studies.
 | `twins_for_detection` | claim `detection` needs a `twin` arm, a `base` arm and `controls.identical_text` | "was fine-tuned" read as the thing you wanted to detect |
 | `no_monitor_reward` | a training op's `reward` is never a monitor; a held-out monitor is named and is in neither `reward` nor `penalty` | training against every monitor you have |
 
-Nine rules can warn: `recovery_headroom`, `kind_fits_hardware`, `gen_cap_vs_pilot`, `window_fits_prompt`,
+Ten rules can warn: `recovery_headroom`, `kind_fits_hardware`, `runtime_envelope`, `gen_cap_vs_pilot`, `window_fits_prompt`,
 `health_checks`, `ops_support_args`, `evaluators_registered` (a declared grader that no measure names),
 `host_model_matches_spec` (a `gpu` spec that names no model) and `seeds_present`. `validate` also reports a missing or broken op file (including the host-file rules in "Your own operations") and what
 `check_inputs` returns. `smoke` accepts a test model; `run` on `lambda` does not.
@@ -147,8 +150,9 @@ Nine rules can warn: `recovery_headroom`, `kind_fits_hardware`, `gen_cap_vs_pilo
 lists, `extensions` and `amendments`. `smoke` and `validate` never lock.
 
 - **Hashed (the locked fields):** `question`, the primary measure, `bar`, `stop_rule`, `cap_usd`,
-  `hardware.max_minutes`, `hardware.max_gpus`, `arms`, `seeds`, `generation` and `waves`; `rule_packs` too, when it is set.
-- **Not hashed:** `models`, `ops`, `evaluators`, `health`, `controls`, `claims`, GPU types and prices, and `study.py`.
+  `hardware.max_minutes`, `hardware.max_gpus`, `arms`, `seeds`, `generation` and `waves`; `rule_packs` too, when it is set, and `models` when
+  `models.run` names an `engine`.
+- **Not hashed:** `models` (of a torch study), `ops`, `evaluators`, `health`, `controls`, `claims`, GPU types and prices, and `study.py`.
   (`study.py` and the op files are covered by the smoke receipt's `code_hash`, not by the lock. Each `run` also writes
   `run_code_hash`, the hash of the study code it used, into `lock.json`; that field is a record, not a locked field.)
   Changing a spec field or a code file makes the smoke receipt stale, so run `smoke` again; no amendment is needed. Treat these as
@@ -171,7 +175,8 @@ lists, `extensions` and `amendments`. `smoke` and `validate` never lock.
 ## Operations
 
 Nine built-in ops (`ops.py` registers them; `host/nm_exp_ops.py` runs the eight that use a GPU, and
-`api_agent_episode` runs on your machine). All model operations use the Hugging Face transformers backend. The kit has no
+`api_agent_episode` runs on your machine). All model operations use the Hugging Face transformers backend; on a Mac,
+`generate` and `agent_episode` can use MLX instead (`mlx_engine.py`, [LOCAL_MAC.md](LOCAL_MAC.md)). The kit has no
 fine-tuning operation and no large-model serving stack; a study that needs one adds its own operation. In the spec, every arg must be one the op
 declares. In a built unit, only mode-changing names (`edit`, `adapter`, `backend` and similar) and wrong values are
 refused, so units may carry labels in `args`.
@@ -340,6 +345,9 @@ are kept apart (`run_mode`, `mode_problems` and `clear_test` in `experiment.py`)
 - **Real-model guard.** `--backend local` or `pool-local` runs on this machine. Without `INTERPLAB_TEST=1` it is refused
   unless you pass `--real-model`, because it would download the study's real model to this machine
   (`real_model_problem` in `cli.py`).
+- **Preflight.** `validate SPEC --backend B` also says whether that backend can ever run the study and whether it is ready
+  right now (`preflight.py`). `run` and `chain` refuse a Mac study on either answer before the lock is written. For a torch
+  study on `lambda` it shows the reservation and the provider's key; on this machine it checks nothing and says so.
 
 ## Project settings
 

@@ -43,7 +43,8 @@ python -m interplab.exp cost     studies/<id>/study.json   # worst case against 
 - Run the smoke with `INTERPLAB_TEST=1` and the real-data variables unset, in a clean work folder. It runs offline, so
   fetch the tiny test model once first: `python -m interplab.doctor --fetch-tiny`.
 - `--backend local` or `pool-local` without `INTERPLAB_TEST=1` is refused unless you add `--real-model`, which would
-  download the study's real model to this machine.
+  download the study's real model to this machine. A study whose model names `engine` `"mlx"` runs on the user's Mac that
+  way, for free ([LOCAL_MAC](../../docs/LOCAL_MAC.md)).
 - A run under `INTERPLAB_TEST=1` is marked a test run. A real run on top of it is refused (and the reverse) until
   `python -m interplab.exp clear-test studies/<id>/study.json` moves the test run aside. A test run's RESULTS.md says so.
 - `smoke` runs one unit of each GPU op from the first wave through the real host code (`pool-local`). It does not try

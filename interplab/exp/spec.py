@@ -19,6 +19,8 @@ from interplab.common import project
 
 KINDS = ("gpu", "api", "cpu")
 ROLES = ("treatment", "twin", "base", "control")
+ENGINES = ("mlx",)                             # what ``models.run.engine`` may name; a pin without one is a torch model, as before
+PRECISIONS = ("4bit", "6bit", "8bit", "bf16")  # of the files a pin with an engine names (checked against their config.json)
 BAR_RULES = (">=", ">", "<=", "<", "custom")
 LOCKED_FIELDS = ("question", "measures.primary", "bar", "stop_rule", "cap_usd", "hardware.max_minutes",
                  "hardware.max_gpus", "arms", "seeds", "generation", "waves")
@@ -154,6 +156,8 @@ class Controls:
 class ModelPin:
     repo: str
     revision: str
+    engine: str | None = None        # "mlx": this machine's Apple GPU (docs/LOCAL_MAC.md); None: torch
+    precision: str | None = None     # goes with an engine: the precision of the repo's files
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,12 @@ class StudySpec:
 
     # -- views
     @property
+    def engine(self) -> str | None:
+        """The engine the study's model runs on ("mlx"), or None for torch."""
+        run = self.models.get("run")
+        return run.engine if run else None
+
+    @property
     def primary(self) -> list[Measure]:
         return [m for m in self.measures if m.primary]
 
@@ -207,6 +217,10 @@ class StudySpec:
         d.pop("path", None)
         if not d.get("rule_packs"):
             d.pop("rule_packs", None)      # absent when empty, so a spec without packs hashes as before
+        for m in d["models"].values():
+            if m.get("engine") is None:        # opt-in fields: a spec without an engine hashes as before
+                m.pop("engine", None)
+                m.pop("precision", None)
         for o in d["ops"]:
             if not o.get("penalty"):
                 o.pop("penalty", None)     # opt-in field: a spec without penalties hashes as before
@@ -291,6 +305,8 @@ def locked_doc(spec: StudySpec) -> dict:
                waves=d["waves"])
     if d.get("rule_packs"):                # locked only when set: turning a pack off after data needs an amendment
         out["rule_packs"] = list(d["rule_packs"])
+    if spec.engine:                        # the same for a local engine: one model, revision and precision per study
+        out["models"] = d["models"]
     return out
 
 
@@ -423,7 +439,15 @@ def parse(doc: dict, path=None) -> tuple[StudySpec | None, list[Problem]]:
     models = {}
     for k, v in (g(doc, "models", dict, w, default={}) or {}).items():
         mw = f"{w}.models.{k}"
-        models[k] = ModelPin(g(v, "repo", str, mw) or "", g(v, "revision", str, mw) or "")
+        engine, precision = g(v, "engine", str, mw, default=None), g(v, "precision", str, mw, default=None)
+        for name, got, known in (("engine", engine, ENGINES), ("precision", precision, PRECISIONS)):
+            if got is not None and got not in known:
+                r.bad(f"{mw}.{name}", f"must be one of {known}, got {got!r} (a note of your own? Delete it: the spec hash "
+                      "stays the same)")
+        if (engine is None) != (precision is None):
+            r.bad(mw, "engine and precision go together: give both for a model on this Mac (engine \"mlx\"), or neither (the "
+                  "spec hash stays the same without them)")
+        models[k] = ModelPin(g(v, "repo", str, mw) or "", g(v, "revision", str, mw) or "", engine, precision)
     spec = StudySpec(
         id=g(doc, "id", str, w) or "?", kind=kind, question=g(doc, "question", str, w, default="") or "",
         arms=r.objs(doc, "arms", w, arm), measures=r.objs(doc, "measures", w, measure), bar=bar,
