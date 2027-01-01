@@ -125,3 +125,53 @@ receipts, then compare with the invoice when it arrives.
 
 Python callers can use `interplab.ledger.api`: `reserved_usd(step)`, `settled_usd()`, `in_flight_usd()`,
 `headroom_usd()`, `reserve(...)` and `settle(...)`. Each takes an optional `root=`.
+
+### Shared automatic reservations
+
+For a user-approved batch of independent studies, use a single ledger folder
+(`INTERPLAB_LEDGER` must point to the same absolute path in every checkout).
+Initialize it once with the approved ceiling, then run each study from its own
+checkout with the usual validation and passing smoke receipt:
+
+```sh
+export INTERPLAB_LEDGER=/absolute/path/to/shared/ledger
+python -m interplab.ledger init --ceiling 10
+python -m interplab.ledger status
+python -m interplab.ledger reserve-study study.json
+python -m interplab.exp run study.json --backend lambda --experimental --allow-launch --wait-capacity 10 --no-keep-warm
+```
+
+`reserve-study` does not grant approval to spend. The session holding the
+user's batch approval still passes the usual launch flags. The command reads
+the reviewed study spec and atomically reserves its worst case before compute,
+refuses duplicate reservations, and leaves 10% of the shared ceiling
+unallocated by default. The usual launch gate remains in place. Use
+`--no-keep-warm` for batches where every host should close at the end.
+Do not release an automatic reservation until every associated rental is
+verified closed; settle from the actual receipts as usual. Uncertain closure
+is not a zero-cost release.
+
+`ledger status --json` reports settled spend, open reservations, their
+conservative projected total, and warning state. The default warning is 75%,
+and new **automatic reservations** pause above 90%; already authorized jobs
+are not stopped merely because of that warning. For a new ledger, configure
+these thresholds with `init --warn-percent 75 --stop-percent 90`; an explicit
+manual reservation remains subject to the hard ceiling. Following user approval,
+`init --raise-to USD` increases the shared ceiling and preserves thresholds.
+It does not extend the hard shutdown deadline of a host already launched.
+The running pool's existing `set-max-usd --work DIR ADD_USD` controls future
+worker admission, only after the approved additional amount has been reserved
+for that step; it does not change a worker's original watchdog deadline.
+
+When another reviewed, compatible study is ready immediately, reuse the host
+rather than pay another boot. See [GPU: Warm hosts and the shared host](GPU.md#3-warm-hosts-and-the-shared-host).
+Reserve both studies against the shared ledger, run sequentially with
+`exp chain ... --keep-warm MINUTES` (one GPU; compatible host files and package
+pins, sufficient memory/capacity and remaining deadline), or attach explicitly
+with `exp run ... --shared-host DIR`. No speculative keep-warm for a study
+that is not ready, and do not use `--leave-warm` in a bounded batch.
+Check `exp warm status`; `exp warm release --all` closes and verifies warm
+rentals. Inspect each pool's `pool_receipt.json` for `cost_unknown_workers`
+and worker `closed`; an unknown cost or unverified closure is a warning and
+must retain its reservation until reconciled. Never treat a failed termination
+as cost zero.
